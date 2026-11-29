@@ -18,17 +18,17 @@ APScheduler внутри процесса. Backfill каждые 10 минут, 
 
 `local INBOX → streamrip (Tidal/Qobuz, если настроен) → yt-dlp/YouTube → missing.csv`. Провайдеры взаимозаменяемы; отсутствие платного аккаунта не ломает бота.
 
-## D-005. Публичный Bot API по умолчанию
+## D-005. Локальный Bot API для гибрида
 
-`USE_LOCAL_BOT_API=false`: один сервис, лимит 50 МБ, всё не-MP3/M4A транскодируется в M4A AAC 320. Локальный Bot API — опция через compose profile, требует `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`.
+`USE_LOCAL_BOT_API=true` по умолчанию: отдельный сервис `telegram-bot-api --local`, до 2 ГБ, нужны `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` и общий volume. Публичный API — fallback: 20 МБ на скачивание, 50 МБ на отправку. `sendAudio` принимает только MP3/M4A, поэтому всё равно транскод в M4A AAC 320.
 
 ## D-006. Безопасный порядок публикации
 
 Подготовить → `sendPhoto` → `sendAudio` → удалить сырое. При ошибке удалить частичный пост и оставить сырое. Не удалять сырое первым.
 
-## D-007. Дедуп по двум ключам
+## D-007. Дедуп per-channel по двум ключам
 
-`posts.post_key` = `spotify:<id>` или `file:<unique_id>`; частичные уникальные индексы по `spotify_id` и `file_unique_id`. `manual_ingest` уникален по `file_unique_id`. Рестарт не плодит дубли.
+`posts` PK `(channel_id, post_key)`, `post_key` = `spotify:<id>` или `file:<unique_id>`; частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)`. `manual_ingest` уникален по `(channel_id, message_id)` и `(channel_id, file_unique_id)`. Тестовые посты не расходуют прод; рестарт не плодит дубли.
 
 ## D-008. Панель карточки — реальный источник
 
@@ -66,11 +66,37 @@ Pillow, палитра из брифа, белая поверхность на `
 
 `F:\projects\bots\spotify-bot-v3`, ветка `spotify-bot-v3`. Коммиты только явными путями; `git add -A` запрещён. Провал гейта — откат ветки и полный текст ошибки.
 
+## D-017. Очередь: backfill → steady
+
+Первый успешный poll создаёт `kind='backfill'` для всех активных треков канала и выставляет `initial_sync_completed`. Треки, добавленные позже, получают `kind='steady'`. Тик публикует backfill каждые 10 минут, пока он есть; после дренажа — steady каждые 3 часа. `jobs` уникален по `(channel_id, spotify_id)`.
+
+## D-018. Ключ ручного дропа
+
+`manual_ingest.ingest_key = "<channel_id>:<message_id>"` — работает и для файла, и для текстовой ссылки. `update_id`/`file_unique_id` хранятся для аудита. Replay не создаёт job; `posts.file_unique_id` ловит тот же файл в новом посте.
+
+## D-019. Порядок backfill
+
+`BACKFILL_ORDER=oldest` по умолчанию: хронологический архив по `added_at`; `newest` и `playlist` — конфигом. `order_key` в jobs, claim по `priority DESC, order_key ASC`.
+
+## D-020. Удалённые из плейлистов
+
+Если у непубликованного трека все источники `active=0` — pending scheduled job отменяется. Manual jobs не отменяются. Уже опубликованное не удаляется.
+
+## D-021. Coverage историческая
+
+Coverage считается по строкам `files` с `matched_spotify_id`, даже если файл удалён (`deleted_at`). `bot coverage --on-disk` — только текущие файлы. `KEEP_AUDIO=true` по умолчанию.
+
+## D-022. Прод-канал начинается с чистого архива
+
+Старые посты прод-канала не засеваются в `posts`; бот начинает новый архив. Перед запуском старые посты очищаются, иначе возможны повторы уже опубликованных треков. `bot seed` не используем.
+
 ## Открытые (СТОП)
 
 - `СТОП:` `ref.png` — файл в чате есть, в репозитории `docs/ref.png` пока нет.
 - `СТОП:` Spotify app credentials и redirect URI.
 - `СТОП:` Telegram token, channel IDs, owner ID; права админа.
+- `СТОП:` `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` для локального Bot API.
+- `СТОП:` старые посты прод-канала очистить до запуска (или подтвердить повторы).
 - `СТОП:` `PLAYLIST_IDS`.
 - `СТОП:` Tidal/Qobuz/Deezer account — если нужен не только YouTube.
 - `СТОП:` VPS host/SSH для деплоя.

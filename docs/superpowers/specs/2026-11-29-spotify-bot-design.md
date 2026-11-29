@@ -57,7 +57,8 @@
 
 - Python 3.12, aiogram 3, httpx, Pillow, mutagen, rapidfuzz, APScheduler, SQLite WAL.
 - VPS Ubuntu 24.04, 1 vCPU / 1 ГБ RAM. Для yt-dlp/ffmpeg рекомендуется 1 ГБ swap; `bot doctor` предупреждает о нехватке диска.
-- Telegram `sendAudio` принимает только `.mp3` и `.m4a`. FLAC/opus/ogg перед отправкой транскодируются. Публичный Bot API: 50 МБ на отправку. Локальный Bot API (`--local`): до 2 ГБ, но это отдельный сервис и `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`; по умолчанию выключен.
+- Telegram `sendAudio` принимает только `.mp3` и `.m4a`. FLAC/opus/ogg перед отправкой транскодируются.
+- Публичный Bot API: скачивание ботом ~20 МБ, отправка 50 МБ. Локальный Bot API (`--local`): скачивание без лимита, отправка до 2 ГБ. Для ручных FLAC-дропов локальный сервер обязателен; по умолчанию `USE_LOCAL_BOT_API=true`. Нужны `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` и общий volume.
 - Spotify API: OAuth PKCE, refresh-token, rate limit 429 с `Retry-After`.
 - Рендер без интернета: шрифты и иконки лежат в `FONTS/`, лицензии рядом.
 - Секреты только в `.env` или в примонтированных secret-файлах, не в образе и не в git.
@@ -79,8 +80,8 @@
 
 ### 4.3 Bot API
 
-- **A. Публичный + транскод (выбран по умолчанию).** Один сервис, 50 МБ, всё, что не MP3/M4A, перекодируется в M4A AAC 320. Плюс: проще деплой. Минус: длинные файлы могут не влезть.
-- **B. Локальный Bot API.** До 2 ГБ, отдельный сервис, `api_id`/`api_hash`, общий volume. Плюс: FLAC и большие файлы. Минус: сложнее и требует решения владельца. Оставляем опцией через `USE_LOCAL_BOT_API=true`.
+- **A. Публичный + транскод.** Один сервис, скачивание ~20 МБ, отправка 50 МБ, всё не-MP3/M4A перекодируется в M4A AAC 320. Плюс: проще деплой. Минус: ручной FLAC >20 МБ не скачать.
+- **B. Локальный Bot API (выбран для гибрида).** Скачивание без лимита, отправка до 2 ГБ, отдельный сервис `telegram-bot-api`, `api_id`/`api_hash`, общий volume. Плюс: FLAC и большие файлы. Минус: второй сервис и credentials. `USE_LOCAL_BOT_API=true` по умолчанию; `false` — публичный fallback с лимитом 20 МБ на ручной файл.
 
 ### 4.4 Порядок публикации
 
@@ -181,42 +182,52 @@ files(
   bitrate INTEGER,
   size INTEGER,
   source TEXT,                          -- local | streamrip | ytdlp | manual
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  deleted_at TEXT                       -- файл удалён, строка остаётся для coverage
 )
 
 jobs(
   id INTEGER PK,
+  channel_id INTEGER NOT NULL,
   spotify_id TEXT REFERENCES tracks(spotify_id),
   file_path TEXT,
-  kind TEXT NOT NULL,                   -- scheduled | manual
+  kind TEXT NOT NULL,                   -- backfill | steady | manual
   priority INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL,                 -- pending | processing | missing | failed | done
+  status TEXT NOT NULL,                 -- pending | processing | missing | failed | cancelled | done
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
+  order_key INTEGER NOT NULL DEFAULT 0, -- порядок backfill: oldest/newest/playlist
   available_at TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  UNIQUE(channel_id, spotify_id)
 )
 
 posts(
-  post_key TEXT PK,                     -- spotify:<id> | file:<unique_id>
+  channel_id INTEGER NOT NULL,
+  post_key TEXT NOT NULL,               -- spotify:<id> | file:<unique_id>
   spotify_id TEXT,
   file_unique_id TEXT,
   card_path TEXT,
   photo_message_id INTEGER,
   audio_message_id INTEGER,
-  channel_id INTEGER,
-  posted_at TEXT NOT NULL
+  posted_at TEXT NOT NULL,
+  PRIMARY KEY(channel_id, post_key)
 )
 
 manual_ingest(
-  file_unique_id TEXT PK,
+  ingest_key TEXT PK,                   -- <channel_id>:<message_id>
+  channel_id INTEGER NOT NULL,
+  message_id INTEGER NOT NULL,
   update_id INTEGER,
+  file_unique_id TEXT,
   spotify_id TEXT,
   raw_chat_id INTEGER,
   raw_message_id INTEGER,
   status TEXT NOT NULL,                 -- queued | posted | duplicate | failed
-  created_at TEXT NOT NULL
+  created_at TEXT NOT NULL,
+  UNIQUE(channel_id, message_id),
+  UNIQUE(channel_id, file_unique_id)
 )
 
 auth(
@@ -232,13 +243,14 @@ runtime_state(
 )
 ```
 
-Индексы: `track_sources(spotify_id)`, `track_sources(active)`, `files(matched_spotify_id)`, `jobs(status, priority, available_at)`, `posts(spotify_id)`, `posts(file_unique_id)`.
+Индексы: `track_sources(spotify_id)`, `track_sources(active)`, `files(matched_spotify_id)`, `jobs(channel_id, status, priority, order_key, available_at)`, `posts(channel_id, spotify_id)`, `posts(channel_id, file_unique_id)`.
 
 Ключевые ограничения:
 
-- `posts` уникален по `post_key`; частичные уникальные индексы по `spotify_id` и `file_unique_id` где не NULL.
-- `manual_ingest.file_unique_id` уникален: повторный апдейт не создаёт job.
-- `jobs` для scheduled имеет один pending job на `spotify_id`; manual может поднять приоритет существующего.
+- `posts` уникален по `(channel_id, post_key)`; частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)` где не NULL.
+- `manual_ingest` уникален по `(channel_id, message_id)` и `(channel_id, file_unique_id)` где не NULL; повторный апдейт не создаёт job.
+- `jobs` уникален по `(channel_id, spotify_id)`; manual может поднять приоритет существующего.
+- Дедуп и история — per-channel: тестовые посты не расходуют треки прод-канала.
 - `track_sources` хранит все источники; `tracks.primary_source_id` — выбранный для карточки.
 
 ## 7. Spotify
@@ -259,6 +271,12 @@ runtime_state(
 - Для каждого трека: upsert `tracks`; upsert `track_sources` с `position` (1-based) и `added_at`.
 - Источники, которых больше нет в ответе, помечаются `active=0`; уже опубликованные треки не удаляются.
 - `primary_source_id`: manual > liked > playlist (первый по `added_at`). Если трек уже имеет primary, не перезаписывать без причины.
+- Enqueue: после upsert для каждого активного трека без `posts` в активном канале и без активного job создать job:
+  - если `initial_sync_completed:<channel_id>` = false → `kind='backfill'`;
+  - иначе → `kind='steady'`.
+  - `order_key` — по `BACKFILL_ORDER` (oldest/newest/playlist).
+  - После успешной транзакции выставить `initial_sync_completed:<channel_id>` = true. Повторный poll идемпотентен.
+- Если у трека все источники `active=0` и он ещё не опубликован — pending scheduled job переводится в `cancelled`; manual jobs не отменяются.
 - 429: `Retry-After`, экспоненциальный backoff, максимум 5 попыток; ошибка в лог и ЛС, если polling не восстановился.
 
 ### 7.3 Метаданные
@@ -295,6 +313,7 @@ runtime_state(
 - топ-20 непокрытых;
 - `--csv` → `STATE/reports/missing.csv`.
 - `--fetch` — сначала попытаться добрать missing через провайдеры (с лимитом и rate limit), потом отчёт.
+- `--on-disk` — считать только файлы, которые сейчас на диске; по умолчанию coverage историческая: строка `files` с `matched_spotify_id` считается покрытием, даже если `deleted_at` заполнен.
 - `COVERAGE_TARGET=85`; CLI печатает «цель достигнута/не достигнута», но не врёт и не округляет вверх.
 
 `missing.csv`:
@@ -336,10 +355,10 @@ class AudioProvider(Protocol):
 - `sendAudio` только MP3/M4A.
 - Если исходник MP3 ≥192 kbps или M4A/AAC ≥192 kbps — оставить, только перетегировать.
 - Иначе — `ffmpeg -vn -c:a aac -b:a 320k -movflags +faststart` → `.m4a`.
-- Если результат > `MAX_UPLOAD_MB` — понизить битрейт 256/192/128; если всё ещё больше — failed + ЛС.
+- `MAX_UPLOAD_MB=2000` при локальном Bot API; при публичном fallback — 50 МБ на отправку и 20 МБ на скачивание. Если результат > лимита — понизить битрейт 256/192/128; если всё ещё больше — failed + ЛС.
 - `performer`, `title`, `album`, `date`, ISRC — из Spotify; `duration` — параметр `sendAudio` из Spotify.
 - Thumbnail: 320×320 JPEG <200 KB из обложки.
-- `KEEP_AUDIO=true`: финальный файл остаётся в `INBOX/` для coverage и повторного рендера. `bot doctor` предупреждает, если диск <2 ГБ.
+- `KEEP_AUDIO=true`: финальный файл остаётся в `INBOX/` для coverage и повторного рендера. Если false — файл удаляется после поста, строка `files` остаётся с `deleted_at`, coverage историческая. `bot doctor` предупреждает, если диск <2 ГБ.
 
 ### 8.4 Ручной файл
 
@@ -456,7 +475,9 @@ Spotify · Apple Music · YouTube Music
 - `PROD_ENABLED=false` по умолчанию: активный канал = `TG_TEST_CHANNEL_ID`; прод-канал игнорируется.
 - `PROD_ENABLED=true`: активный канал = `TG_CHANNEL_ID`; тест-канал игнорируется, пока флаг не вернут.
 - Планировщик и ручные дропы работают только с активным каналом.
-- После отмашки: `PROD_ENABLED=true`, рестарт, `bot publish --once` — один живой пост. Дальше планировщик.
+- Дедуп per-channel: тестовые посты не расходуют треки прод-канала. У прод-канала своя история `posts`/`jobs`.
+- Прод-канал уже содержит старые посты. Они не засеваются: бот начинает новый архив. Перед запуском старые посты удалить/очистить, иначе возможны повторы; это осознанное решение владельца.
+- После отмашки: `PROD_ENABLED=true`, рестарт, `bot publish --once` (опционально `--spotify <id|url>`) — один живой пост. Дальше планировщик.
 - Бот должен быть админом активного канала с правами post/delete; `bot doctor` проверяет.
 
 ### 10.4 Игнор своих постов
@@ -476,7 +497,7 @@ Spotify · Apple Music · YouTube Music
 
 Порядок:
 
-1. Проверить канал, игнор своих, `manual_ingest` по `file_unique_id`/`update_id`.
+1. Проверить канал, игнор своих, `manual_ingest` по `ingest_key = "<channel_id>:<message_id>"`; `update_id` и `file_unique_id` сохраняются для аудита. Это работает и для текстовой ссылки, где `file_unique_id` нет.
 2. Если ссылка — резолв Spotify; если файл — скачать (лимит).
 3. Проверить дубль по `posts.spotify_id` / `posts.file_unique_id`.
 4. Дубль → удалить сырое, ЛС «уже было + ссылка», `manual_ingest.status=duplicate`.
@@ -495,10 +516,12 @@ APScheduler `AsyncIOScheduler`, `max_instances=1`, `coalesce=True`, `misfire_gra
 
 - `publish_tick` — каждую минуту:
   1. Если есть manual pending — один.
-  2. Иначе если есть pending scheduled:
-     - backlog и `now - last_backfill >= BACKFILL_INTERVAL_MIN` → один, обновить `last_backfill_at`;
-     - иначе если `now - last_steady >= STEADY_INTERVAL_H` → один, обновить `last_steady_at`.
-  3. Иначе ничего.
+  2. Иначе если есть pending `kind='backfill'` и `now - last_backfill >= BACKFILL_INTERVAL_MIN` → один, обновить `last_backfill_at`.
+  3. Иначе если есть pending `kind='steady'` и `now - last_steady >= STEADY_INTERVAL_H` → один, обновить `last_steady_at`.
+  4. Иначе ничего.
+
+`backfill` — это initial snapshot канала: все активные треки, которые были до первого успешного poll. `steady` — треки, добавленные после `initial_sync_completed`. Пока есть pending backfill, steady не трогаем; после дренажа backfill работает steady. Это и есть переключение из брифа.
+
 - `poll_spotify` — каждые 15 минут.
 - `backup_tick` — ежедневно `03:30` Europe/Moscow.
 - `cleanup_tick` — ежедневно `04:00`: tmp, старые карточки, jobs `processing` старше 10 минут → pending, missing retry раз в сутки.
@@ -511,12 +534,14 @@ Claim job:
 UPDATE jobs SET status='processing', updated_at=?
 WHERE id = (
   SELECT id FROM jobs
-  WHERE status='pending' AND available_at <= ?
-  ORDER BY priority DESC, created_at ASC LIMIT 1
+  WHERE channel_id=? AND status='pending' AND available_at <= ?
+  ORDER BY priority DESC, order_key ASC, created_at ASC LIMIT 1
 ) AND status='pending';
 ```
 
 Плюс `asyncio.Lock` в процессе. Если процесс упал в `processing`, cleanup вернёт job в pending; `posts` не даст дубль.
+
+`order_key`: `oldest` — `unixepoch(COALESCE(added_at, now))`; `newest` — отрицательный unixepoch; `playlist` — `position` выбранного источника. Дефолт `BACKFILL_ORDER=oldest` (хронологический архив); меняется конфигом до первого запуска.
 
 Backfill batch size: 1 по умолчанию (`BACKFILL_BATCH_SIZE=1`), чтобы не флудить канал. При 10-минутном тике это 6 треков/час. Если нужно быстрее — конфиг.
 
@@ -524,11 +549,12 @@ Steady: 1 трек каждые 3 часа, если есть pending. Если 
 
 ## 13. Дедуп и идемпотентность
 
-- `posts.post_key` PK: `spotify:<id>` или `file:<unique_id>`.
-- Частичные уникальные индексы по `spotify_id` и `file_unique_id`.
+- `posts` PK `(channel_id, post_key)`: `spotify:<id>` или `file:<unique_id>`.
+- Частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)`.
+- `manual_ingest` PK `ingest_key = "<channel_id>:<message_id>"`; `update_id`/`file_unique_id` — для аудита; повторный update не создаёт job.
 - Перед публикацией: `INSERT` в `posts` не делаем; сначала проверка, затем после успеха — запись. Для гонок — `BEGIN IMMEDIATE` + уникальный индекс; второй writer получает `IntegrityError` и не публикует.
-- `manual_ingest` уникален по `file_unique_id`; повторный update не создаёт job.
-- `jobs` для scheduled уникален по `spotify_id` среди pending/processing; manual upsert повышает приоритет.
+- `jobs` уникален по `(channel_id, spotify_id)` среди pending/processing; manual upsert повышает приоритет.
+- Дедуп per-channel: тест и прод — разные архивы; тестовый пост не мешает живому посту того же трека.
 - Рестарт: `posts` — источник истины; cleanup возвращает зависшие jobs; повторная публикация невозможна.
 - Crash после фото, до аудио: `jobs`/`posts` хранят `photo_message_id`; на старте orphan photo удаляется, job возвращается в pending.
 
@@ -539,10 +565,10 @@ bot run
 bot auth
 bot poll
 bot scan
-bot coverage [--fetch] [--csv] [--json]
+bot coverage [--fetch] [--csv] [--json] [--on-disk]
 bot backfill --dry-run [--limit N]
 bot render --dry-run [<file|url>] [--out STATE/preview]
-bot publish --once [--dry-run]
+bot publish --once [--dry-run] [--spotify <id|url>]
 bot doctor
 bot backup
 ```
@@ -596,8 +622,9 @@ FONTS_DIR=/app/FONTS
 BACKFILL_INTERVAL_MIN=10
 STEADY_INTERVAL_H=3
 BACKFILL_BATCH_SIZE=1
+BACKFILL_ORDER=oldest
 SPOTIFY_POLL_INTERVAL_MIN=15
-MAX_UPLOAD_MB=50
+MAX_UPLOAD_MB=2000
 KEEP_AUDIO=true
 COVERAGE_TARGET=85
 
@@ -610,7 +637,7 @@ DEEZER_ARL=
 YTDLP_COOKIES_FILE=
 ODESLI_ENABLED=true
 
-USE_LOCAL_BOT_API=false
+USE_LOCAL_BOT_API=true
 LOCAL_BOT_API_URL=http://telegram-bot-api:8081
 TELEGRAM_API_ID=
 TELEGRAM_API_HASH=
@@ -622,7 +649,7 @@ LOG_LEVEL=INFO
 
 - `SPOTIFY_REFRESH_TOKEN` — только bootstrap; после `bot auth` источник истины — SQLite.
 - `PLAYLIST_IDS` — через запятую; пусто = только liked songs.
-- `USE_LOCAL_BOT_API=true` включает отдельный сервис `telegram-bot-api` (compose profile) и требует `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`; по умолчанию false.
+- `USE_LOCAL_BOT_API=true` — отдельный сервис `telegram-bot-api`, требует `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`; по умолчанию true, потому что иначе ручной FLAC >20 МБ не скачать. `false` — публичный fallback: 20 МБ на скачивание, 50 МБ на отправку.
 - Секреты не коммитить; `.env` в `.gitignore` и `.dockerignore`.
 
 ## 16. Docker, деплой, бэкап
@@ -630,16 +657,18 @@ LOG_LEVEL=INFO
 - `Dockerfile`: python:3.12-slim, ffmpeg, Deno (для yt-dlp), зависимости из `pyproject.toml`, non-root user, `FONTS/` в образе.
 - `docker-compose.yml`:
   - `bot`: build, `env_file: .env`, volumes `./INBOX:/data/inbox`, `./STATE:/data/state`, `./FONTS:/app/FONTS:ro`, `restart: unless-stopped`, healthcheck `curl -f http://127.0.0.1:8080/healthz`.
-  - `telegram-bot-api` (profile `local-api`): `tdlib/telegram-bot-api:latest`, `--local`, `--api-id`, `--api-hash`, volume `./STATE/telegram-bot-api:/var/lib/telegram-bot-api`.
+  - `telegram-bot-api` (по умолчанию): `tdlib/telegram-bot-api:latest`, `--local`, `--api-id`, `--api-hash`, volume `./STATE/telegram-bot-api:/var/lib/telegram-bot-api`; bot монтирует тот же volume по тому же пути, чтобы читать локальные файлы.
+  - Публичный fallback: `USE_LOCAL_BOT_API=false`, сервис `telegram-bot-api` не запускается (`docker compose up -d bot`); лимиты 20/50 МБ.
 - `/healthz`: 200, если scheduler жив, последний `publish_tick` < 5 минут назад, БД доступна; 503 иначе.
 - Бэкап: `sqlite3` backup API → `STATE/backup/spotify-YYYYMMDD.sqlite3`, хранить 7; после успешного бэкапа — `runtime_state.last_backup_at`; ошибка — ЛС.
 - Логи: stdout, `docker logs`; без секретов.
 - Первый запуск:
   1. `.env` заполнить.
-  2. `docker compose run --rm bot auth`.
-  3. `docker compose run --rm bot coverage` (или `--fetch`).
-  4. `docker compose run --rm bot backfill --dry-run --limit 3`.
-  5. `docker compose up -d`.
+  2. Если бот уже работал на публичном API — один раз вызвать `logOut` на облачном API; иначе локальный сервер не получит updates.
+  3. `docker compose run --rm bot auth`.
+  4. `docker compose run --rm bot coverage` (или `--fetch`).
+  5. `docker compose run --rm bot backfill --dry-run --limit 3`.
+  6. `docker compose up -d` (bot + telegram-bot-api).
 - VPS: 1 vCPU/1 ГБ достаточно для обычного трека; при активном yt-dlp/ffmpeg — swap 1 ГБ; диск ≥20 ГБ, `bot doctor` следит.
 - Прод: `PROD_ENABLED=false` → тест; после отмашки `true`, рестарт, `bot publish --once`.
 
@@ -660,12 +689,12 @@ LOG_LEVEL=INFO
 4. `bot render --dry-run` → 3 PNG.
 5. `bot coverage` на тестовой библиотеке → процент и CSV.
 6. Тест-канал: ручной mp3 → фото + аудио, сырое удалено.
-7. Тест-канал: ручной flac → транскод, фото + аудио, сырое удалено.
+7. Тест-канал: ручной flac → скачан локальным Bot API, транскод, фото + аудио, сырое удалено.
 8. Тест-канал: ссылка Spotify → аудио найдено, фото + аудио.
 9. Дубль → «уже было», второго поста нет.
 10. Рестарт → дублей нет.
 11. Scheduled backfill/steady → пост без вмешательства.
-12. Прод после отмашки → один живой пост.
+12. Прод после отмашки → один живой пост; тестовые посты не блокируют прод (dedup per-channel); старые посты очищены или повторы подтверждены.
 
 Провал гейта: ветку не оставлять, откатить, отчитаться полным текстом ошибки. Коммиты только явными путями; `git add -A` запрещён.
 
@@ -674,11 +703,13 @@ LOG_LEVEL=INFO
 - `ref.png` — положить в `docs/ref.png` (в чате приложен; в репозитории пока нет).
 - Spotify app: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, добавить redirect URI.
 - Telegram: токен бота, ID тест-канала и прод-канала, `TG_OWNER_ID`; бот — админ с post/delete.
+- `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` — обязательны для локального Bot API (FLAC-дропы); получить на my.telegram.org.
+- Прод-канал: старые посты не засеваются, бот начинает новый архив. Перед запуском очистить старые посты или подтвердить, что возможные повторы допустимы. `bot seed` не используем.
 - `PLAYLIST_IDS` — какие плейлисты тянуть.
 - Tidal/Qobuz/Deezer — есть ли аккаунт; если нет, цепочка работает на yt-dlp, coverage может быть ниже 85%.
 - VPS: хост/SSH для деплоя (или деплой отдельной командой владельца).
 - Подтвердить визуальные мелочи: белая поверхность + `#F9F9FF` фон; футер `yui.fm` (опционально `@yunakiya`); иконки источника; 3 PNG-фикстуры.
-- Подтвердить `BACKFILL_BATCH_SIZE=1` и `COVERAGE_TARGET=85`.
+- Подтвердить `BACKFILL_BATCH_SIZE=1`, `BACKFILL_ORDER=oldest` и `COVERAGE_TARGET=85`.
 
 ## 19. Порядок реализации (план будет отдельно)
 
