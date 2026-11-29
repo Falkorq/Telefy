@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import sqlite3
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,7 @@ logger = logging.getLogger(__name__)
 Renderer = Callable[[CardData, Path, Path], Path]
 
 MANUAL_SOURCE_NAME = "Из канала"
+ORPHAN_KEY_PREFIX = "orphan_photo:"
 
 
 class PublishError(RuntimeError):
@@ -121,9 +123,19 @@ class PublishService:
         if job_id is None:
             raise PublishError("cannot publish a job without an id")
 
-        orphan_key = f"orphan_photo:{job_id}"
+        orphan_key = f"{ORPHAN_KEY_PREFIX}{job_id}"
         channel_id = job.channel_id
         try:
+            existing = await self._find_existing_post(job)
+            if existing is not None:
+                logger.info(
+                    "job %s is already published as %s; skipping send",
+                    job_id,
+                    existing.post_key,
+                )
+                await self._finish_duplicate(job, existing, orphan_key)
+                return existing
+
             track = await self._resolve_track(job)
             audio_source = await self._resolve_audio(job, track)
             post_key = (
@@ -132,10 +144,23 @@ class PublishService:
                 else f"file:{job.file_unique_id}"
             )
 
-            transcoded = await ensure_playable_audio(
-                audio_source, max_mb=self.settings.upload_limit_mb
+            transcoded = Path(
+                await ensure_playable_audio(
+                    audio_source, max_mb=self.settings.upload_limit_mb
+                )
             )
-            audio_path = self._keep_audio(post_key, Path(transcoded))
+            audio_path = self._keep_audio(post_key, transcoded)
+            if job.file_path is not None and Path(job.file_path) != audio_path:
+                # A retry after a failure must not point at the moved source.
+                await self.db.execute(
+                    "UPDATE jobs SET file_path=?, updated_at=? WHERE id=?",
+                    (str(audio_path), utcnow_iso(), job_id),
+                )
+            if audio_path != transcoded:
+                await self._mark_file_deleted(transcoded)
+
+            # Tag first: the final files row and card must see the post tags.
+            tag_audio(audio_path, track)
             final_file = analyze_file(audio_path)
             if self.settings.keep_audio:
                 await self.db.upsert_file(
@@ -145,7 +170,6 @@ class PublishService:
                         source="local",
                     )
                 )
-            tag_audio(audio_path, track)
 
             source = (
                 await self.db.get_primary_source(track.spotify_id)
@@ -220,25 +244,11 @@ class PublishService:
                 audio_message_id=link.audio_message_id,
                 posted_at=utcnow_iso(),
             )
-            await self.queue.complete(job_id, post)
-            # The post is already published and recorded; a bookkeeping
-            # failure must not send the job (and the photo) into the error path.
-            try:
-                await self.db.execute(
-                    "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
-                )
-                await self.db.set_state("last_publish", post.posted_at)
-                await self._set_manual_status(job, "posted")
-            except Exception:
-                logger.warning(
-                    "post %s completed but its bookkeeping failed",
-                    post.post_key,
-                    exc_info=True,
-                )
-            await self.sender.notify_owner(
-                f"✅ Готово: {track.artist} — {track.title}\n{link.url}"
+            stored = await self._complete_job(job_id, post, orphan_key)
+            await self._after_publish(
+                job, stored, audio_path, final_file, track, link.url
             )
-            return post
+            return stored
         except Exception as exc:
             logger.exception("publish job %s failed", job_id)
             try:
@@ -259,8 +269,137 @@ class PublishService:
                     "could not mark job %s as failed", job_id, exc_info=True
                 )
             await self._set_manual_status(job, "failed")
-            await self.sender.notify_owner(f"❌ Ошибка публикации: {exc}")
+            try:
+                await self.sender.notify_owner(f"❌ Ошибка публикации: {exc}")
+            except Exception:
+                logger.warning("could not notify owner", exc_info=True)
             raise
+
+    async def _find_existing_post(self, job: Job) -> Post | None:
+        if not job.spotify_id and not job.file_unique_id:
+            return None
+        return await self.db.get_post(
+            job.channel_id,
+            spotify_id=job.spotify_id or None,
+            file_unique_id=job.file_unique_id,
+        )
+
+    async def _finish_duplicate(
+        self, job: Job, post: Post, orphan_key: str
+    ) -> None:
+        await self._mark_job_done(job.id, orphan_key)
+        await self._set_manual_status(job, "posted")
+        url = ""
+        try:
+            if post.photo_message_id is not None:
+                url = await self.sender.post_url(
+                    post.channel_id, post.photo_message_id
+                )
+        except Exception:
+            logger.warning("could not build a duplicate post link", exc_info=True)
+        try:
+            await self.sender.notify_owner(f"✅ Уже опубликовано\n{url}".rstrip())
+        except Exception:
+            logger.warning("could not notify owner", exc_info=True)
+
+    async def _complete_job(
+        self, job_id: int, post: Post, orphan_key: str
+    ) -> Post:
+        try:
+            async with self.db.transaction():
+                await self.queue.complete(job_id, post)
+                # Same transaction: a crash cannot leave a stale orphan key
+                # that cleanup would mistake for a partial post.
+                await self.db.execute(
+                    "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+                )
+            return post
+        except sqlite3.IntegrityError:
+            # A concurrent writer inserted the same post first. The photo and
+            # audio are live; treat this as already published, not a failure.
+            logger.warning(
+                "post %s already existed while completing job %s",
+                post.post_key,
+                job_id,
+            )
+            await self._mark_job_done(job_id, orphan_key)
+            existing = await self.db.get_post(
+                post.channel_id,
+                spotify_id=post.spotify_id,
+                file_unique_id=post.file_unique_id,
+            )
+            return existing or post
+
+    async def _mark_job_done(self, job_id: int | None, orphan_key: str) -> None:
+        if job_id is None:
+            return
+        async with self.db.transaction():
+            await self.db.execute(
+                "UPDATE jobs SET status='done', last_error=NULL, "
+                "available_at=NULL, updated_at=? WHERE id=?",
+                (utcnow_iso(), job_id),
+            )
+            await self.db.execute(
+                "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+            )
+
+    async def _after_publish(
+        self,
+        job: Job,
+        post: Post,
+        audio_path: Path,
+        final_file: AudioFile,
+        track: Track,
+        url: str,
+    ) -> None:
+        """Best-effort bookkeeping after the post is already recorded."""
+        try:
+            await self.db.set_state("last_publish", post.posted_at)
+        except Exception:
+            logger.warning("could not record last_publish", exc_info=True)
+        await self._set_manual_status(job, "posted")
+        if not self.settings.keep_audio:
+            try:
+                await self._finalize_transient_audio(
+                    audio_path, final_file, track
+                )
+            except Exception:
+                logger.warning(
+                    "could not finalize transient audio %s",
+                    audio_path,
+                    exc_info=True,
+                )
+        try:
+            await self.sender.notify_owner(
+                f"✅ Готово: {track.artist} — {track.title}\n{url}"
+            )
+        except Exception:
+            logger.warning("could not notify owner", exc_info=True)
+
+    async def _finalize_transient_audio(
+        self, audio_path: Path, final_file: AudioFile, track: Track
+    ) -> None:
+        """Record historical coverage and remove audio when KEEP_AUDIO=false."""
+        await self.db.upsert_file(
+            replace(
+                final_file,
+                matched_spotify_id=track.spotify_id or None,
+                source="local",
+                deleted_at=utcnow_iso(),
+            )
+        )
+        audio_path.unlink(missing_ok=True)
+
+    async def _mark_file_deleted(self, path: Path) -> None:
+        exists = await self.db.scalar(
+            "SELECT 1 FROM files WHERE path=?", (str(path),)
+        )
+        if not exists:
+            return
+        await self.db.execute(
+            "UPDATE files SET deleted_at=? WHERE path=?",
+            (utcnow_iso(), str(path)),
+        )
 
     async def _resolve_track(self, job: Job) -> Track:
         if job.spotify_id:
@@ -323,9 +462,16 @@ class PublishService:
             return
         try:
             channel_value, message_value = str(raw).split(":", 1)
-            await self.sender.delete_message(
-                int(channel_value), int(message_value)
+            channel_id = int(channel_value)
+            message_id = int(message_value)
+        except ValueError:
+            logger.warning("malformed orphan photo state %s=%s", orphan_key, raw)
+            await self.db.execute(
+                "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
             )
+            return
+        try:
+            deleted = await self.sender.delete_message(channel_id, message_id)
         except Exception:
             logger.warning(
                 "could not delete orphan photo from state %s=%s",
@@ -333,10 +479,24 @@ class PublishService:
                 raw,
                 exc_info=True,
             )
-        finally:
-            await self.db.execute(
-                "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+            return
+        if deleted is False:
+            logger.warning(
+                "Telegram refused to delete orphan photo %s in %s; keeping state",
+                message_id,
+                channel_id,
             )
+            try:
+                await self.sender.notify_owner(
+                    f"Не удалось удалить фото {message_id} в канале "
+                    f"{channel_id}; удалите его вручную."
+                )
+            except Exception:
+                logger.warning("could not notify owner", exc_info=True)
+            return
+        await self.db.execute(
+            "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+        )
 
     async def _set_manual_status(self, job: Job, status: str) -> None:
         if job.raw_message_id is None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,15 @@ from spotify_bot.audio.service import AcquiredAudio
 from spotify_bot.card.layout import CardData
 from spotify_bot.config import Settings
 from spotify_bot.db import Database
-from spotify_bot.models import AudioFile, Job, ManualIngest, Track, TrackSource
+from spotify_bot.models import (
+    AudioFile,
+    Job,
+    ManualIngest,
+    Post,
+    Track,
+    TrackSource,
+    utcnow_iso,
+)
 from spotify_bot.publish import PublishError, PublishService, track_from_file
 from spotify_bot.queue import JobQueue
 from spotify_bot.telegram.sender import SendError
@@ -429,7 +438,7 @@ async def test_publish_accepts_manual_file_within_duration_window(
 
 
 @pytest.mark.asyncio
-async def test_keep_audio_false_does_not_move_or_index(
+async def test_keep_audio_false_deletes_audio_and_records_history(
     db: Database,
     settings: Settings,
     track: Track,
@@ -445,9 +454,14 @@ async def test_keep_audio_false_does_not_move_or_index(
     post = await fake_services.service.publish_job(job)
 
     assert post.photo_message_id == 10
-    assert source_audio.is_file()
+    assert not source_audio.exists()
     assert not (settings.inbox_dir / f"spotify_{track.spotify_id}.mp3").exists()
-    assert await db.scalar("SELECT COUNT(*) FROM files") == 0
+    rows = await db.fetch_all("SELECT * FROM files")
+    assert len(rows) == 1
+    assert Path(rows[0]["path"]) == source_audio
+    assert rows[0]["matched_spotify_id"] == track.spotify_id
+    assert rows[0]["source"] == "local"
+    assert rows[0]["deleted_at"] is not None
 
 
 @pytest.mark.asyncio
@@ -467,3 +481,193 @@ async def test_render_failure_fails_job_without_posting(
     assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "failed"
     assert fake_services.sender.calls == []
     assert "ошибка" in fake_services.sender.dm_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_keep_audio_false_failure_keeps_audio_for_retry(
+    db: Database,
+    settings: Settings,
+    track: Track,
+    tmp_path: Path,
+    fake_services: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "keep_audio", False)
+    source_audio = write_mp3(tmp_path / "download.mp3")
+    fake_services.acquirer.path = source_audio
+    fake_services.sender.fail_on = "send_audio"
+    job = await _scheduled_job(db, track, kind="steady")
+
+    with pytest.raises(SendError):
+        await fake_services.service.publish_job(job)
+
+    assert source_audio.is_file()
+    assert await db.scalar("SELECT COUNT(*) FROM files") == 0
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "failed"
+
+
+@pytest.mark.asyncio
+async def test_manual_job_retries_after_keep_audio_move(
+    db: Database,
+    settings: Settings,
+    fake_services: Any,
+) -> None:
+    source_audio = write_mp3(settings.inbox_dir / "u1.mp3", title="Raw title")
+    await _record_ingest(db)
+    job = await _manual_job(db, source_audio, spotify_id=None)
+    fake_services.sender.fail_on = "send_audio"
+
+    with pytest.raises(SendError):
+        await fake_services.service.publish_job(job)
+
+    moved = settings.inbox_dir / "file_u1.mp3"
+    row = await db.fetch_one("SELECT file_path, status FROM jobs WHERE id=?", (job.id,))
+    assert row is not None
+    assert Path(row["file_path"]) == moved
+    assert row["status"] == "failed"
+    assert moved.is_file()
+    assert not source_audio.exists()
+
+    await db.execute(
+        "UPDATE jobs SET status='pending', attempts=0, available_at=NULL "
+        "WHERE id=?",
+        (job.id,),
+    )
+    retry = await JobQueue(db).claim(CHANNEL_ID, kind="manual")
+    assert retry is not None
+    assert retry.file_path == moved
+    fake_services.sender.fail_on = None
+    fake_services.sender.calls.clear()
+
+    post = await fake_services.service.publish_job(retry)
+
+    assert post.post_key == "file:u1"
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
+    assert fake_services.sender.calls == ["send_photo", "send_audio"]
+
+
+@pytest.mark.asyncio
+async def test_existing_post_skips_send_and_marks_job_done(
+    db: Database,
+    settings: Settings,
+    fake_services: Any,
+) -> None:
+    existing = Post(
+        channel_id=CHANNEL_ID,
+        post_key="file:u1",
+        file_unique_id="u1",
+        photo_message_id=10,
+        audio_message_id=11,
+        posted_at=utcnow_iso(),
+    )
+    await db.insert_post(existing)
+    await _record_ingest(db)
+    job = await _manual_job(
+        db,
+        settings.inbox_dir / "missing.mp3",
+        spotify_id=None,
+        file_unique_id="u1",
+    )
+
+    post = await fake_services.service.publish_job(job)
+
+    assert post == existing
+    assert fake_services.sender.calls == []
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
+    assert (
+        await db.scalar("SELECT status FROM manual_ingest WHERE ingest_key='200:7'")
+        == "posted"
+    )
+    assert "Уже" in fake_services.sender.dm_text
+
+
+@pytest.mark.asyncio
+async def test_duplicate_complete_keeps_photo_and_marks_job_done(
+    db: Database,
+    track: Track,
+    tmp_path: Path,
+    fake_services: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_services.acquirer.path = write_mp3(tmp_path / "download.mp3")
+    job = await _scheduled_job(db, track, kind="steady")
+
+    async def duplicate_complete(job_id: int, post: Post) -> None:
+        raise sqlite3.IntegrityError("UNIQUE constraint failed: posts")
+
+    monkeypatch.setattr(
+        fake_services.service.queue, "complete", duplicate_complete
+    )
+
+    post = await fake_services.service.publish_job(job)
+
+    assert post.photo_message_id == 10
+    assert (CHANNEL_ID, 10) not in fake_services.sender.deleted
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
+    assert "Ошибка" not in fake_services.sender.dm_text
+
+
+@pytest.mark.asyncio
+async def test_keep_audio_tags_final_row_and_marks_moved_source_deleted(
+    db: Database,
+    settings: Settings,
+    track: Track,
+    tmp_path: Path,
+    fake_services: Any,
+) -> None:
+    source_audio = write_mp3(tmp_path / "download.mp3", title="Old title")
+    await db.upsert_file(
+        AudioFile(
+            path=source_audio,
+            title="Old title",
+            duration_s=1.04,
+            codec="MP3",
+            bitrate=128_000,
+            size=source_audio.stat().st_size,
+            source="ytdlp",
+        )
+    )
+    fake_services.acquirer.path = source_audio
+    job = await _scheduled_job(db, track, kind="steady")
+
+    await fake_services.service.publish_job(job)
+
+    old_row = await db.fetch_one("SELECT * FROM files WHERE path=?", (str(source_audio),))
+    assert old_row is not None
+    assert old_row["deleted_at"] is not None
+    final_path = settings.inbox_dir / f"spotify_{track.spotify_id}.mp3"
+    final_row = await db.fetch_one("SELECT * FROM files WHERE path=?", (str(final_path),))
+    assert final_row is not None
+    assert final_row["deleted_at"] is None
+    assert final_row["title"] == track.title
+    assert final_row["matched_spotify_id"] == track.spotify_id
+    assert final_row["source"] == "local"
+
+
+@pytest.mark.asyncio
+async def test_manual_status_posted_even_if_last_publish_write_fails(
+    db: Database,
+    settings: Settings,
+    fake_services: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source_audio = write_mp3(settings.inbox_dir / "u1.mp3")
+    await _record_ingest(db)
+    job = await _manual_job(db, source_audio, spotify_id=None)
+    original_set_state = db.set_state
+
+    async def flaky_set_state(key: str, value: Any) -> None:
+        if key == "last_publish":
+            raise RuntimeError("db write failed")
+        await original_set_state(key, value)
+
+    monkeypatch.setattr(db, "set_state", flaky_set_state)
+
+    post = await fake_services.service.publish_job(job)
+
+    assert post.post_key == "file:u1"
+    assert (
+        await db.scalar("SELECT status FROM manual_ingest WHERE ingest_key='200:7'")
+        == "posted"
+    )
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"

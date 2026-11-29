@@ -34,11 +34,14 @@ class FakePublish:
         self.calls = 0
         self.kinds: list[str] = []
         self.jobs: list[Job] = []
+        self.error: Exception | None = None
 
     async def publish_job(self, job: Job) -> Post:
         self.calls += 1
         self.kinds.append(job.kind)
         self.jobs.append(job)
+        if self.error is not None:
+            raise self.error
         return Post(channel_id=job.channel_id, post_key=f"test:{job.id}")
 
 
@@ -463,6 +466,126 @@ async def test_cleanup_runs_manual_ingest_reconciliation(
 
 
 @pytest.mark.asyncio
+async def test_startup_recovery_resets_processing_and_cleans_orphans(
+    db: Database,
+    scheduler: Scheduler,
+    fake_sender: Any,
+    clock: Any,
+) -> None:
+    job = await add_job(
+        db,
+        "steady",
+        status="processing",
+        updated_at=iso_at(clock.now - 60),
+    )
+    await db.set_state("orphan_photo:7", "200:10")
+    await record_ingest(db, created_at=iso_at(clock.now - 700))
+
+    await scheduler.startup_recovery()
+
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job,)) == "pending"
+    assert fake_sender.deleted == [(CHANNEL_ID, 10)]
+    assert await db.get_state("orphan_photo:7") is None
+    assert (
+        await db.scalar("SELECT status FROM manual_ingest WHERE ingest_key='200:7'")
+        == "failed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_keeps_orphan_state_when_telegram_refuses_delete(
+    db: Database,
+    scheduler: Scheduler,
+    fake_sender: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    await db.set_state("orphan_photo:7", "200:10")
+
+    async def refuse(channel_id: int, message_id: int) -> bool:
+        return False
+
+    monkeypatch.setattr(fake_sender, "delete_message", refuse)
+
+    await scheduler.cleanup_tick()
+
+    assert await db.get_state("orphan_photo:7") == "200:10"
+    assert "200" in fake_sender.dm_text
+    assert "10" in fake_sender.dm_text
+    assert "вручную" in fake_sender.dm_text
+
+
+@pytest.mark.asyncio
+async def test_cleanup_does_not_delete_card_of_a_done_post(
+    db: Database,
+    scheduler: Scheduler,
+    fake_sender: Any,
+) -> None:
+    job_id = await add_job(db, "manual", status="done", file_unique_id="u1")
+    await db.insert_post(
+        Post(
+            channel_id=CHANNEL_ID,
+            post_key="file:u1",
+            file_unique_id="u1",
+            photo_message_id=10,
+            audio_message_id=11,
+            posted_at=utcnow_iso(),
+        )
+    )
+    await db.set_state(f"orphan_photo:{job_id}", "200:10")
+
+    await scheduler.cleanup_tick()
+
+    assert fake_sender.deleted == []
+    assert await db.get_state(f"orphan_photo:{job_id}") is None
+
+
+@pytest.mark.asyncio
+async def test_failed_job_keeps_health_green(
+    db: Database,
+    scheduler: Scheduler,
+    publish: FakePublish,
+    health: HealthState,
+    clock: Any,
+) -> None:
+    await add_job(db, "manual")
+    publish.error = RuntimeError("send_audio failed")
+    # /healthz uses wall-clock time; keep the fake scheduler clock fresh.
+    clock.now = time.time()
+
+    await scheduler.publish_tick()
+
+    assert health.last_tick_at == clock.now
+    assert health.last_error is None
+    async with TestClient(TestServer(create_health_app(health))) as client:
+        response = await client.get("/healthz")
+        payload = await response.json()
+    assert response.status == 200
+    assert payload["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_fatal_tick_error_fails_health(
+    db: Database,
+    scheduler: Scheduler,
+    health: HealthState,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def broken_claim(channel_id: int, kind: str | None = None) -> Job | None:
+        raise RuntimeError("database unavailable")
+
+    monkeypatch.setattr(scheduler.queue, "claim", broken_claim)
+
+    await scheduler.publish_tick()
+
+    assert health.last_error is not None
+    async with TestClient(TestServer(create_health_app(health))) as client:
+        response = await client.get("/healthz")
+        payload = await response.json()
+    assert response.status == 503
+    assert payload["ok"] is False
+
+
+@pytest.mark.asyncio
 async def test_start_uses_expected_triggers_and_options(
     scheduler: Scheduler,
     settings: Settings,
@@ -489,7 +612,7 @@ async def test_start_uses_expected_triggers_and_options(
         "poll_tick",
         "backup_tick",
         "cleanup_tick",
-        "reconcile_manual",
+        "startup_recovery",
     }
     assert jobs["publish_tick"]["trigger"] == "interval"
     assert jobs["publish_tick"]["seconds"] == 60
@@ -497,7 +620,7 @@ async def test_start_uses_expected_triggers_and_options(
     assert jobs["backup_tick"]["trigger"] == "cron"
     assert (jobs["backup_tick"]["hour"], jobs["backup_tick"]["minute"]) == (3, 30)
     assert (jobs["cleanup_tick"]["hour"], jobs["cleanup_tick"]["minute"]) == (4, 0)
-    assert jobs["reconcile_manual"]["trigger"] == "date"
+    assert jobs["startup_recovery"]["trigger"] == "date"
     for job in jobs.values():
         assert job["max_instances"] == 1
         assert job["coalesce"] is True
