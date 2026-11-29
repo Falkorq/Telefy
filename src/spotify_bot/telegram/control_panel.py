@@ -48,10 +48,10 @@ def _collection_state(collection: Collection) -> str:
     return STATE_STEADY
 
 
-def _missing_label(title: str, artist: str) -> str:
-    if title and artist:
-        return f"{title} — {artist}"
-    return title or artist or "Без названия"
+def _missing_label(primary: str, secondary: str) -> str:
+    if primary and secondary:
+        return f"{primary} — {secondary}"
+    return primary or secondary or "Без названия"
 
 
 class PanelRenderer:
@@ -237,8 +237,8 @@ class PanelRenderer:
         if data.missing:
             lines.append("<h2>Нет в наличии</h2>")
             lines.append("<ul>")
-            for title, artist in data.missing[:5]:
-                lines.append(f"<li>{_escape(_missing_label(title, artist))}</li>")
+            for primary, secondary in data.missing[:5]:
+                lines.append(f"<li>{_escape(_missing_label(primary, secondary))}</li>")
             lines.append("</ul>")
             if len(data.missing) > 5:
                 lines.append(f"<p>… и ещё {len(data.missing) - 5}.</p>")

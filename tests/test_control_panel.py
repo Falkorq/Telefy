@@ -187,7 +187,10 @@ def test_settings_panel_is_read_only_and_shows_limits(settings: Settings) -> Non
 
 
 def test_coverage_panel_limits_missing_tracks_to_five(settings: Settings) -> None:
-    missing = tuple((f"Song {index}", f"Artist {index}") for index in range(1, 8))
+    missing = tuple(
+        (f"Artist {index} - Song {index}", f"reason {index}")
+        for index in range(1, 8)
+    )
     data = CoverageSummary(
         percent=42.5,
         total=40,
@@ -202,9 +205,9 @@ def test_coverage_panel_limits_missing_tracks_to_five(settings: Settings) -> Non
     assert "<b>40</b>" in html
     assert "<b>17</b>" in html
     assert "<b>12</b>" in html
-    assert "Song 1 — Artist 1" in html
-    assert "Song 5 — Artist 5" in html
-    assert "Song 6" not in html
+    assert "Artist 1 - Song 1 — reason 1" in html
+    assert "Artist 5 - Song 5 — reason 5" in html
+    assert "Artist 6" not in html
     assert "и ещё 2" in html
     assert 'data="tf:home"' in html
     assert 'data="tf:sync"' in html
