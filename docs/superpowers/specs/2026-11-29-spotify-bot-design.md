@@ -317,7 +317,7 @@ runtime_state(
 - опубликовано / не опубликовано;
 - топ-20 непокрытых;
 - `--csv` → `STATE/reports/missing.csv`.
-- `--fetch` — сначала попытаться добрать missing через провайдеры (с лимитом и rate limit), потом отчёт.
+- `--fetch` — сначала попытаться добрать missing через провайдеры (с rate limit), потом отчёт. `--fetch-limit N` — сколько попыток за запуск, default 20, `0` = все.
 - `--on-disk` — считать только файлы, которые сейчас на диске; по умолчанию coverage историческая: строка `files` с `matched_spotify_id` считается покрытием, даже если `deleted_at` заполнен.
 - `COVERAGE_TARGET=85`; CLI печатает «цель достигнута/не достигнута», но не врёт и не округляет вверх.
 
@@ -342,11 +342,11 @@ class AudioProvider(Protocol):
 Порядок `AUDIO_PROVIDER_ORDER=local,streamrip,ytdlp`:
 
 1. **Local.** Сканирует `INBOX/` и `files`; если файл уже есть и матчится — использовать. Новые файлы индексируются `bot scan`.
-2. **Streamrip (Tidal/Qobuz/Deezer).** Опционален. Если в `.env` есть креды, генерируется временный `streamrip` config в `STATE/tmp` (0600), вызывается `rip` с таймаутом, результат проверяется. Tidal/Qobuz требуют premium; без кредов провайдер пропускается.
+2. **Streamrip (Tidal/Qobuz/Deezer).** Опционален. Если задан `STREAMRIP_CONFIG` — подготовленный `rip config`/`rip config --tidal` файл (0600, не в git/образе), вызывается `rip --config <path>` с таймаутом, результат проверяется. Tidal/Qobuz требуют premium; без конфига провайдер пропускается. Env-креды Tidal/Qobuz/Deezer не используются.
 3. **yt-dlp (YouTube/YouTube Music).** `ytsearch1:<artist> - <title>`, `--no-playlist`, bestaudio, cookies из `YTDLP_COOKIES_FILE` (опционально), Deno/JS runtime. Скачанный кандидат проверяется по длительности и fuzzy; при несовпадении — следующий кандидат/провайдер.
 4. **Missing.** Ни один провайдер не дал валидный файл → `missing.csv`, job `missing`, ежедневный retry.
 
-Секреты Tidal/Qobuz/Deezer/yt-dlp — только `.env`/secret-файлы, не в образ и не в git.
+Секреты `STREAMRIP_CONFIG`/yt-dlp cookies — только secret-файлы (0600)/`.env`, не в образ и не в git.
 
 ### 8.2 Анализ файла
 
@@ -581,7 +581,7 @@ bot run
 bot auth
 bot poll
 bot scan
-bot coverage [--fetch] [--csv] [--json] [--on-disk]
+bot coverage [--fetch] [--fetch-limit N] [--csv] [--json] [--on-disk]
 bot backfill --dry-run [--limit N]
 bot render --dry-run [<file|url>] [--out STATE/preview]
 bot publish --once [--dry-run] [--spotify <id|url>]
@@ -645,11 +645,7 @@ KEEP_AUDIO=true
 COVERAGE_TARGET=85
 
 AUDIO_PROVIDER_ORDER=local,streamrip,ytdlp
-TIDAL_USERNAME=
-TIDAL_PASSWORD=
-QOBUZ_EMAIL=
-QOBUZ_PASSWORD=
-DEEZER_ARL=
+STREAMRIP_CONFIG=
 YTDLP_COOKIES_FILE=
 ODESLI_ENABLED=true
 
@@ -673,7 +669,7 @@ LOG_LEVEL=INFO
 - `Dockerfile`: python:3.12-slim, ffmpeg, Deno (для yt-dlp), зависимости из `pyproject.toml`, non-root user, `FONTS/` в образе.
 - `docker-compose.yml`:
   - `bot`: build, `env_file: .env`, volumes `./INBOX:/data/inbox`, `./STATE:/data/state`, `./FONTS:/app/FONTS:ro`, `restart: unless-stopped`, healthcheck `curl -f http://127.0.0.1:8080/healthz`.
-  - `telegram-bot-api` (по умолчанию): `tdlib/telegram-bot-api:latest`, `--local`, `--api-id`, `--api-hash`, volume `./STATE/telegram-bot-api:/var/lib/telegram-bot-api`; bot монтирует тот же volume по тому же пути, чтобы читать локальные файлы.
+  - `telegram-bot-api` (по умолчанию): `aiogram/telegram-bot-api:latest`, env `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, `TELEGRAM_LOCAL=1`, volume `./STATE/telegram-bot-api:/var/lib/telegram-bot-api`; image работает uid/gid 101, каталог чоунится `101:101`; bot монтирует тот же volume по тому же пути read-only, чтобы читать локальные файлы.
   - Публичный fallback: `USE_LOCAL_BOT_API=false`, сервис `telegram-bot-api` не запускается (`docker compose up -d bot`); лимиты 20/50 МБ.
 - `/healthz`: 200, если scheduler жив, последний `publish_tick` < 5 минут назад, БД доступна; 503 иначе.
 - Бэкап: `sqlite3` backup API → `STATE/backup/spotify-YYYYMMDD.sqlite3`, хранить 7; после успешного бэкапа — `runtime_state.last_backup_at`; ошибка — ЛС.

@@ -16,11 +16,11 @@ APScheduler внутри процесса. Backfill каждые 10 минут, 
 
 ## D-004. Цепочка аудио-провайдеров
 
-`local INBOX → streamrip (Tidal/Qobuz, если настроен) → yt-dlp/YouTube → missing.csv`. Провайдеры взаимозаменяемы; отсутствие платного аккаунта не ломает бота.
+`local INBOX → streamrip (Tidal/Qobuz/Deezer через подготовленный `STREAMRIP_CONFIG`) → yt-dlp/YouTube → missing.csv`. Env-креды Tidal/Qobuz/Deezer не используются; без конфига streamrip пропускается. Провайдеры взаимозаменяемы; отсутствие платного аккаунта не ломает бота.
 
 ## D-005. Локальный Bot API для гибрида
 
-`USE_LOCAL_BOT_API=true` по умолчанию: отдельный сервис `telegram-bot-api --local`, до 2 ГБ, нужны `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` и общий volume. Публичный API — fallback: 20 МБ на скачивание, 50 МБ на отправку. `sendAudio` принимает только MP3/M4A, поэтому всё равно транскод в M4A AAC 320.
+`USE_LOCAL_BOT_API=true` по умолчанию: сервис `aiogram/telegram-bot-api:latest` с `TELEGRAM_LOCAL=1`, до 2 ГБ, нужны `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`; image uid/gid 101, каталог `STATE/telegram-bot-api` чоунится `101:101`, bot монтирует его read-only. Публичный API — fallback: 20 МБ на скачивание, 50 МБ на отправку. `sendAudio` принимает только MP3/M4A, поэтому всё равно транскод в M4A AAC 320.
 
 ## D-006. Безопасный порядок публикации
 
