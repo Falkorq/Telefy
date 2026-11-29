@@ -298,11 +298,32 @@ def _seed_missing_tracks(settings: Settings, track: Track, count: int) -> list[T
             isrc=None,
             title=f"Song {index}",
             spotify_url=None,
+            cover_url=None,
         )
         for index in range(count)
     ]
-    for item in tracks:
-        _seed_track(settings, item)
+
+    async def seed() -> None:
+        db = Database(settings.db_path)
+        await db.connect()
+        await db.migrate()
+        try:
+            for item in tracks:
+                await db.upsert_track(item)
+                await db.upsert_source(
+                    TrackSource(
+                        spotify_id=item.spotify_id,
+                        collection_type="liked",
+                        collection_id="liked",
+                        collection_name="Избранное",
+                        position=1,
+                        added_at=item.added_at,
+                    )
+                )
+        finally:
+            await db.close()
+
+    asyncio.run(seed())
     return tracks
 
 
@@ -338,6 +359,41 @@ def test_coverage_fetch_limit_zero_fetches_all(
     assert sorted(acquirer.requested) == sorted(item.spotify_id for item in tracks)
     assert "Fetch limit reached" not in result.stderr
     assert json.loads(result.stdout)["total"] == 3
+
+
+def test_coverage_fetch_limit_zero_attempts_all_over_twenty(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    tracks = _seed_missing_tracks(settings, track, 21)
+    acquirer = FakeAcquirer()
+    monkeypatch.setattr(
+        cli, "build_context", lambda: FakeContext(settings, acquirer=acquirer)
+    )
+
+    result = _invoke(["coverage", "--fetch", "--fetch-limit", "0", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(acquirer.requested) == 21
+    assert sorted(acquirer.requested) == sorted(item.spotify_id for item in tracks)
+    assert "Fetch limit reached" not in result.stderr
+    assert json.loads(result.stdout)["total"] == 21
+
+
+def test_coverage_fetch_limit_five_attempts_exactly_five(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    _seed_missing_tracks(settings, track, 21)
+    acquirer = FakeAcquirer()
+    monkeypatch.setattr(
+        cli, "build_context", lambda: FakeContext(settings, acquirer=acquirer)
+    )
+
+    result = _invoke(["coverage", "--fetch", "--fetch-limit", "5", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(acquirer.requested) == 5
+    assert "Fetch limit reached: 5" in result.stderr
+    assert json.loads(result.stdout)["total"] == 21
 
 
 # ---------------------------------------------------------------------------
