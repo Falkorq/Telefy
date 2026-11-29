@@ -190,7 +190,7 @@ async def test_migrate_creates_tables(tmp_path):
     await db.migrate()
     names = await db.fetch_all("select name from sqlite_master where type='table'")
     assert {"tracks", "track_sources", "files", "jobs", "posts",
-            "manual_ingest", "auth", "runtime_state", "schema_version"} <= set(names)
+            "manual_ingest", "auth", "runtime_state", "schema_version"} <= {r["name"] for r in names}
     assert await db.get_state("missing", "fallback") == "fallback"
     await db.close()
 ```
@@ -237,11 +237,12 @@ git commit -m "feat: project skeleton, config, models, database"
 
 **Files:**
 - Create: `src/spotify_bot/spotify/__init__.py`, `src/spotify_bot/spotify/auth.py`, `src/spotify_bot/spotify/client.py`
+- Modify: `src/spotify_bot/db.py` — add `get_auth(key)` / `set_auth(key, value)` helpers for the `auth` table.
 - Test: `tests/test_spotify_auth.py`, `tests/test_spotify_client.py`
 
 **Interfaces:**
 - Produces `PkcePair(verifier, challenge)`; `create_pkce() -> PkcePair`; `build_auth_url(settings, state, pkce) -> str`; `async exchange_code(settings, code, verifier, http) -> SpotifyTokens`; `SpotifyTokens(access_token, refresh_token, expires_at)`.
-- Produces `SpotifyAuth(db, settings, http)` with `async ensure_token() -> str`; stores JSON under `auth` key `spotify_tokens`; refreshes when `<60s` left.
+- Produces `SpotifyAuth(db, settings, http)` with `async ensure_token() -> str`; stores JSON under `auth` key `spotify_tokens` via `db.set_auth`, reads via `db.get_auth`; refreshes when `<60s` left.
 - Produces `SpotifyClient(http, token_provider: Callable[[], Awaitable[str]])` with `async get_track(track_id) -> Track`; `async search_track(isrc: str | None, title: str, artist: str) -> Track | None`; `iter_liked() -> AsyncIterator[TrackSourceItem]`; `iter_playlist_tracks(playlist_id) -> AsyncIterator[TrackSourceItem]`; `async get_playlist(playlist_id) -> PlaylistInfo`.
 - `TrackSourceItem(track: Track, source: TrackSource)`; `PlaylistInfo(id: str, name: str)`.
 
@@ -266,7 +267,7 @@ async def test_refresh_persists_new_token(db, respx_mock):
     auth = SpotifyAuth(db, settings, httpx.AsyncClient())
     token = await auth.ensure_token()
     assert token == "new"
-    assert "r2" in await db.get_state("spotify_tokens")
+    assert "r2" in await db.get_auth("spotify_tokens")
 ```
 
 - [ ] **Step 2: Run and verify failure**
@@ -276,7 +277,7 @@ Expected: FAIL because `auth.py` is missing.
 
 - [ ] **Step 3: Implement `auth.py`**
 
-PKCE: `secrets.token_urlsafe(64)`, SHA-256, base64url without `=`. Auth URL: `https://accounts.spotify.com/authorize` with `client_id`, `response_type=code`, `redirect_uri`, `code_challenge_method=S256`, `code_challenge`, `state`, `scope` (space-joined). Token exchange: `POST https://accounts.spotify.com/api/token` form fields `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`; include `client_secret` if configured. Refresh: `grant_type=refresh_token`, `refresh_token`, `client_id`, optional secret. Persist `SpotifyTokens` JSON with `expires_at = time.time() + expires_in`. If DB empty, use `spotify_refresh_token` as bootstrap; call refresh. `ensure_token` returns valid access token.
+Add `Database.get_auth(key) -> str | None` and `Database.set_auth(key, value)` to `db.py` (upsert into `auth`, update `updated_at`). PKCE: `secrets.token_urlsafe(64)`, SHA-256, base64url without `=`. Auth URL: `https://accounts.spotify.com/authorize` with `client_id`, `response_type=code`, `redirect_uri`, `code_challenge_method=S256`, `code_challenge`, `state`, `scope` (space-joined). Token exchange: `POST https://accounts.spotify.com/api/token` form fields `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `code_verifier`; include `client_secret` if configured. Refresh: `grant_type=refresh_token`, `refresh_token`, `client_id`, optional secret. Persist `SpotifyTokens` JSON with `expires_at = time.time() + expires_in` via `db.set_auth("spotify_tokens", json.dumps(...))`. If DB empty, use `spotify_refresh_token` as bootstrap; call refresh. `ensure_token` returns valid access token.
 
 - [ ] **Step 4: Write failing client tests**
 
@@ -439,7 +440,7 @@ def test_isrc_from_id3_vorbis_mp4():
     assert extract_isrc({"----:com.apple.iTunes:ISRC": [b"USQE91500001"]}) == "USQE91500001"
 
 def test_fuzzy_requires_duration(track, audio_file):
-    audio_file.duration_s = track.duration_ms / 1000 + 4
+    audio_file = replace(audio_file, duration_s=track.duration_ms / 1000 + 4)
     assert match_file(track, audio_file) is None
 
 @pytest.mark.asyncio
@@ -574,7 +575,7 @@ git commit -m "feat: audio providers, verification, transcode"
 - Test: `tests/test_card_text.py`, `tests/test_card_render.py`
 
 **Interfaces:**
-- `CardData(title, artist, album, year, duration_s, explicit, cover_path, source_icon, source_name, track_position, track_number, total_tracks, disc_number, album_type, quality_label)`.
+- `CardData(title, artist, album, year, duration_s, explicit, cover_path, source_icon, source_name, track_position, track_number, total_tracks, disc_number, album_type, quality_label)` — define it in `card/layout.py` and re-export from `card/__init__.py` so the Task 1 `card_data` fixture and later tasks resolve it.
 - `load_font(size: int, weight: str) -> ImageFont.FreeTypeFont`; `fit_title(draw, text, max_width, max_lines=2) -> tuple[font, list[str], int]`; `fit_line(draw, text, max_width, sizes) -> tuple[font, str]`.
 - `draw_icon(draw, name: str, x, y, size, color) -> None`.
 - `chip_labels(data: CardData) -> list[tuple[str, str]]` — 8 labels in render order; omits missing data.
@@ -862,7 +863,7 @@ async def test_audio_failure_leaves_raw(db, job, fake_services):
     fake_sender.fail_on = "send_audio"
     with pytest.raises(SendError):
         await service.publish_job(job)
-    assert job.status == "failed"
+    assert await db.scalar("select status from jobs where id=?", (job.id,)) == "failed"
     assert fake_sender.deleted_raw is False
 ```
 
@@ -874,7 +875,7 @@ async def test_audio_failure_leaves_raw(db, job, fake_services):
 3. `audio_path = ensure_playable_audio(..., max_mb=settings.upload_limit_mb)`; `final_file = analyze_file(audio_path)`; `tag_audio(audio_path, track)`.
 4. `source = await db.get_primary_source(track.spotify_id) if track.spotify_id else None`; `post_position = source.position if source and source.position else await db.count_posts(channel_id) + 1`; `source_icon` = `favorite` for liked, `queue_music` for playlist, `download` for manual/none; `source_name` = `source.collection_name` or «Из канала»; `cover = await fetch_cover(track, http, settings.state_dir / "cache" / "covers")`.
 5. `CardData(title=track.title, artist=track.artist, album=track.album, year=track.year, duration_s=track.duration_ms//1000, explicit=track.explicit, cover_path=cover, source_icon=..., source_name=..., track_position=post_position, track_number=track.track_number, total_tracks=track.total_tracks, disc_number=track.disc_number, album_type=track.album_type, quality_label=quality_label(final_file))`.
-6. `render_card(...)`, `link = sender.send_post(card_path=..., audio_path=..., cover_path=cover, ..., on_photo_sent=lambda mid: db.set_state(f"orphan_photo:{job.id}", f"{channel_id}:{mid}"))`; `post_key = f"spotify:{track.spotify_id}" if track.spotify_id else f"file:{job.file_unique_id}"`; `post = Post(channel_id=channel_id, post_key=post_key, spotify_id=track.spotify_id or None, file_unique_id=job.file_unique_id, card_path=..., photo_message_id=link.photo_message_id, audio_message_id=link.audio_message_id, posted_at=utcnow_iso())`.
+6. `render_card(...)`; define `async def mark_orphan(mid): await db.set_state(f"orphan_photo:{job.id}", f"{channel_id}:{mid}")`; `link = sender.send_post(card_path=..., audio_path=..., cover_path=cover, ..., on_photo_sent=mark_orphan)`; `post_key = f"spotify:{track.spotify_id}" if track.spotify_id else f"file:{job.file_unique_id}"`; `post = Post(channel_id=channel_id, post_key=post_key, spotify_id=track.spotify_id or None, file_unique_id=job.file_unique_id, card_path=..., photo_message_id=link.photo_message_id, audio_message_id=link.audio_message_id, posted_at=utcnow_iso())`.
 7. `queue.complete(job.id, post)`; clear `orphan_photo:<job.id>`; DM "готово + ссылка" with `link.url` best-effort.
 8. On exception: delete any orphan photo (state), clear state, `queue.fail`; DM error; re-raise for tests or log.
 
