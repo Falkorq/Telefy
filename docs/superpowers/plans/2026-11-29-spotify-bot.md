@@ -364,7 +364,7 @@ async def test_removed_sources_cancel_pending(db, fake_client):
     await poller.poll(200)
     await fake_client.remove_all_sources()
     await poller.poll(200)
-    assert await db.scalar("select count(*) from jobs where status='cancelled'") == 1
+    assert await db.scalar("select count(*) from jobs where status='cancelled'") == 2
 ```
 
 - [ ] **Step 2: Run and verify failure**
@@ -377,7 +377,7 @@ Expected: FAIL because `poll.py`/`queue.py` are missing.
 `poll` fetches liked + every `PLAYLIST_IDS` playlist; upserts `tracks` and `track_sources` with `position` and `added_at`; collects seen keys; calls `db.deactivate_missing_sources(channel_id, seen)`; queries active tracks without a `posts` row in the channel; for each without an active job, enqueue:
 - if `initial_sync_completed:<channel_id>` is false → `backfill`;
 - else → `steady`.
-After enqueue, set `initial_sync_completed:<channel_id>` to `"1"` in the same transaction. `order_key_for` uses `BACKFILL_ORDER`: oldest = `int(datetime.fromisoformat(track.added_at).timestamp())`, newest = negative, playlist = `source.position`. Missing `added_at` uses `now`.
+After enqueue, set `initial_sync_completed:<channel_id>` to `"1"` in the same transaction. `order_key_for` uses `BACKFILL_ORDER`: oldest = `int(datetime.fromisoformat(track.added_at).timestamp())`, newest = negative, playlist = `source.position`. Missing `added_at` uses `now`. `upsert_track` preserves the earliest non-null `added_at` across sources (liked + playlists), so `oldest` is stable and chronological; add a multi-source test with liked 2019 + playlist 2024.
 `JobQueue.claim` uses `BEGIN IMMEDIATE` and the SQL from spec §12 with `channel_id` and optional `kind`; returns `Job` or `None`. `complete` inserts the post and marks job done in one transaction. `fail` sets status/error/attempts and `available_at` for retry. `cancel_inactive` sets pending scheduled jobs to `cancelled` when the track has no active sources. `enqueue_manual` inserts; on `IntegrityError` for either unique key (`channel_id,spotify_id` or `channel_id,file_unique_id`), selects the existing job, raises `priority` to 100, and returns its id.
 
 - [ ] **Step 4: Write failing queue tests**
@@ -818,7 +818,7 @@ Expected: FAIL.
 `handle`:
 1. `ingest_key = f"{req.channel_id}:{req.message_id}"`; `ManualIngest` row; `record_manual_ingest`; if false -> `ignored`.
 2. Extract Spotify ID from `req.text` or caption (caller passes caption as text).
-3. If link: `track = await spotify.get_track(id)`; if file also present, download and use as file; if only link, `file_path=None`.
+3. If link: `track = await spotify.get_track(id)`; `await db.upsert_track(track)` (the manual job FK requires the tracks row); if file also present, download and use as file; if only link, `file_path=None`.
 4. If no link and file: download; `file = analyze_file(path)`; `track = await spotify.search_track(file.isrc, file.title or "", file.artist or "", int(file.duration_s * 1000))`. If no match, `track=None` and post by file tags with «без Spotify» (manual only). This is the only path that creates a manual post without Spotify.
 5. Duplicate check: `post = await db.get_post(channel_id, spotify_id=track.spotify_id if track else None, file_unique_id=req.file_unique_id)`; if found -> `link = await sender.post_url(post.channel_id, post.photo_message_id)`, delete raw, DM «уже было + <link>», mark duplicate.
 6. Enqueue manual job: `await queue.enqueue_manual(channel_id, track.spotify_id if track else None, file_path, req.file_unique_id, raw_chat_id=channel_id, raw_message_id=req.message_id)`; set manual_ingest status queued; return.
@@ -920,7 +920,7 @@ async def test_cleanup_deletes_orphan_photo(db, scheduler, fake_sender):
 State in `runtime_state` keyed by channel. `start()` creates `AsyncIOScheduler(timezone=settings.tz)` with `publish_tick` every 60s, `poll_tick` every `spotify_poll_interval_min`, `backup_tick` at 03:30, `cleanup_tick` at 04:00; `max_instances=1`, `coalesce=True`, `misfire_grace_time=60`.
 `poll_tick`: `poller.poll(active_channel_id)`, set `last_poll_at`, catch/log, DM on repeated failure.
 `backup_tick`: `backup_database(settings.db_path, state_dir/"backup", keep=7)`, set `last_backup_at`.
-`cleanup_tick`: reset `processing` jobs older than 10 minutes to `pending`; delete `STATE/tmp` older than 1 day; orphan photo cleanup: for each `runtime_state` key `orphan_photo:*`, parse `channel_id:message_id`, call `sender.delete_message`, then delete the state key. `PublishService` sets this key via the `on_photo_sent` callback after `send_photo` and clears it after success; on audio failure it deletes the photo immediately and clears the key. This is the crash-after-photo recovery.
+`cleanup_tick`: reset `processing` jobs older than 10 minutes to `pending`; requeue `failed`/`missing` jobs whose `available_at <= now` to `pending` (daily retry contract for transient failures and missing audio); delete `STATE/tmp` older than 1 day; orphan photo cleanup: for each `runtime_state` key `orphan_photo:*`, parse `channel_id:message_id`, call `sender.delete_message`, then delete the state key. `PublishService` sets this key via the `on_photo_sent` callback after `send_photo` and clears it after success; on audio failure it deletes the photo immediately and clears the key. This is the crash-after-photo recovery.
 
 `backup_database`: use `sqlite3.Connection.backup` in a thread; filename `spotify-YYYYMMDD.sqlite3`; delete older than 7 by mtime. Test creates 8 files, calls, asserts 7.
 `health`: aiohttp `GET /healthz` returns 200 if `last_tick_at` within 300s and no fatal error, else 503; JSON `{"ok": true, "last_tick_at": ...}`. Test with `aiohttp.test_utils`.
