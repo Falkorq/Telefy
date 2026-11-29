@@ -270,6 +270,33 @@ async def test_poll_fetches_configured_playlists(db: Database, settings: Setting
 
 
 @pytest.mark.asyncio
+async def test_oldest_uses_earliest_added_at_across_sources(
+    db: Database, settings: Settings
+) -> None:
+    configured = settings.model_copy(update={"playlist_ids": "pl-1"})
+    client = FakeSpotifyClient(
+        [
+            liked_item("sp-shared", 1, "2019-01-01T00:00:00+00:00"),
+            playlist_item("sp-shared", "pl-1", 1, "2024-06-01T00:00:00+00:00"),
+            playlist_item("sp-playlist", "pl-1", 2, "2024-01-01T00:00:00+00:00"),
+        ]
+    )
+    poller = SpotifyPoller(db, client, configured)
+
+    result = await poller.poll(200)
+
+    assert result.enqueued == 2
+    assert await db.scalar(
+        "select added_at from tracks where spotify_id='sp-shared'"
+    ) == "2019-01-01T00:00:00+00:00"
+    keys = {
+        row["spotify_id"]: row["order_key"]
+        for row in await db.fetch_all("select spotify_id, order_key from jobs")
+    }
+    assert keys["sp-shared"] < keys["sp-playlist"]
+
+
+@pytest.mark.asyncio
 async def test_poll_keeps_manual_sources_active(
     db: Database, fake_client: FakeSpotifyClient, settings: Settings
 ) -> None:

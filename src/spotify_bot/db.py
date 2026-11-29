@@ -365,7 +365,10 @@ class Database:
               disc_number=excluded.disc_number,
               album_type=excluded.album_type,
               total_tracks=excluded.total_tracks,
-              added_at=COALESCE(excluded.added_at, tracks.added_at),
+              added_at=MIN(
+                COALESCE(tracks.added_at, excluded.added_at),
+                COALESCE(excluded.added_at, tracks.added_at)
+              ),
               primary_source_id=COALESCE(
                 excluded.primary_source_id, tracks.primary_source_id
               )

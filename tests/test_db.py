@@ -114,6 +114,21 @@ async def test_track_and_source_upserts(db, track):
 
 
 @pytest.mark.asyncio
+async def test_track_added_at_keeps_earliest_date(db, track):
+    await db.upsert_track(replace(track, added_at="2024-06-01T00:00:00+00:00"))
+    await db.upsert_track(replace(track, added_at="2019-01-01T00:00:00+00:00"))
+    assert await db.scalar("select added_at from tracks") == (
+        "2019-01-01T00:00:00+00:00"
+    )
+
+    await db.upsert_track(replace(track, added_at="2025-01-01T00:00:00+00:00"))
+    await db.upsert_track(replace(track, added_at=None))
+    assert await db.scalar("select added_at from tracks") == (
+        "2019-01-01T00:00:00+00:00"
+    )
+
+
+@pytest.mark.asyncio
 async def test_get_active_tracks_excludes_inactive_sources(db, track):
     await db.upsert_track(track)
     await db.upsert_source(
