@@ -8,7 +8,7 @@
 
 - `ruff check .` — clean.
 - `mypy .` - clean (51 source files).
-- `pytest -q` - **537 passed, 4 skipped**.
+- `pytest -q` - **538 passed, 4 skipped**.
 - `python -m spotify_bot render --dry-run --out STATE/preview` — 3 PNG, проверены 1440×1080.
 - `scripts/gates.ps1` / `scripts/gates.sh` — exit 0 (из активированного `.venv`).
 

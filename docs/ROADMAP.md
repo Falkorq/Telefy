@@ -4,7 +4,7 @@
 
 ## Сейчас
 
-- 2026-11-29: v3 + owner control panel готовы. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 537 passed / 4 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `main` (код `2617eb4`), отчёт: `docs/REPORT.md`.
+- 2026-11-29: v3 + owner control panel готовы. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 538 passed / 4 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `main` (код `2617eb4`), отчёт: `docs/REPORT.md`.
 - Control panel: same bot owner DM, dynamic `collections`, playlist-link add + backfill, liked toggle, sync/coverage/pause, rich messages + `TgAndroidIcons` fallback. Live rich/Docker gates не прогонялись.
 - Живые гейты не прогонялись: нет реальных Telegram/Spotify credentials, тест-канала и Docker daemon. Coverage на реальной библиотеке не измерен; FLAC-транскод проверен только синтетическим fixture. Прод-канал не трогали.
 - Перед live: заполнить `.env`, `bot auth`, `bot coverage --fetch`, `bot backfill --dry-run`, Docker/local Bot API, затем чеклист `docs/RUNBOOK.md`; старые посты прода очистить или подтвердить повторы.
@@ -69,7 +69,7 @@
 
 - [x] `ruff check .`
 - [x] `mypy .`
-- [x] `pytest -q` (537 passed, 4 skipped)
+- [x] `pytest -q` (538 passed, 4 skipped)
 - [x] 3 PNG 1440×1080 verified.
 - [ ] Test channel: mp3, flac, link, duplicate, restart, scheduled. **Blocked:** no real tokens/channels.
 - [ ] Coverage ≥85% или честный отчёт. **Blocked:** no Spotify credentials/library.

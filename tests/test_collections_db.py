@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import pytest
 
-from spotify_bot.db import Database
+from spotify_bot.db import MIGRATION_1, MIGRATION_2, Database
 from spotify_bot.models import Collection, Track, TrackSource
 
 
@@ -17,6 +17,37 @@ async def test_migration_two_creates_collections_table(db: Database) -> None:
         row["name"] for row in await db.fetch_all("pragma index_list(collections)")
     }
     assert "idx_collections_enabled" in indexes
+
+
+@pytest.mark.asyncio
+async def test_migration_three_adds_revision_to_existing_database(tmp_path) -> None:
+    db = Database(tmp_path / "v2.db")
+    await db.connect()
+    try:
+        for version, script in ((1, MIGRATION_1), (2, MIGRATION_2)):
+            for statement in script.split(";"):
+                if statement.strip():
+                    async with db.connection.execute(statement):
+                        pass
+            await db.connection.execute(
+                "INSERT INTO schema_version (version, applied_at) "
+                "VALUES (?, '2024-01-01T00:00:00+00:00')",
+                (version,),
+            )
+        await db.connection.execute(
+            "INSERT INTO collections (id, kind, name, added_at) "
+            "VALUES ('old', 'playlist', 'Old', '2024-01-01T00:00:00+00:00')"
+        )
+        await db.connection.commit()
+
+        await db.migrate()
+
+        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 3
+        assert await db.scalar(
+            "SELECT revision FROM collections WHERE id='old'"
+        ) == 0
+    finally:
+        await db.close()
 
 
 @pytest.mark.asyncio

@@ -193,7 +193,7 @@ transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
 ```text
 ruff check .        clean
 mypy .              clean (51 source files)
-pytest -q           537 passed, 4 skipped
+pytest -q           538 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 
