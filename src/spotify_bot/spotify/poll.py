@@ -93,7 +93,9 @@ class SpotifyPoller:
         if enabled and not fetched:
             # A total Spotify outage stays visible to the scheduler and the
             # owner; a single broken playlist does not abort the whole poll.
-            raise next(iter(failures.values()))
+            first_failure = next(iter(failures.values()), None)
+            if first_failure is not None:
+                raise first_failure
 
         added = len(seen_tracks - existing)
         updated = len(seen_tracks & existing)
