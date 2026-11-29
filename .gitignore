@@ -1,4 +1,5 @@
 .env
+.task-temp/
 .venv/
 __pycache__/
 *.py[cod]
