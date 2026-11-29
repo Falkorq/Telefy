@@ -15,7 +15,9 @@ from typing import Any
 
 import httpx
 import pytest
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.enums import ChatMemberStatus
+from aiogram.exceptions import TelegramNetworkError
 from pydantic import SecretStr, ValidationError
 from typer.testing import CliRunner
 
@@ -104,6 +106,7 @@ def _seed_track(
     source: bool = True,
     job_kind: str | None = None,
     order_key: int = 0,
+    available_at: str | None = None,
 ) -> None:
     async def seed() -> None:
         db = Database(settings.db_path)
@@ -128,6 +131,7 @@ def _seed_track(
                     spotify_id=track.spotify_id,
                     kind=job_kind,  # type: ignore[arg-type]
                     order_key=order_key,
+                    available_at=available_at,
                 )
         finally:
             await db.close()
@@ -286,6 +290,56 @@ def test_coverage_fetch_requests_missing_audio(
     assert "Fetching" not in result.stdout
 
 
+def _seed_missing_tracks(settings: Settings, track: Track, count: int) -> list[Track]:
+    tracks = [
+        replace(
+            track,
+            spotify_id=f"sp-fetch-{index}",
+            isrc=None,
+            title=f"Song {index}",
+            spotify_url=None,
+        )
+        for index in range(count)
+    ]
+    for item in tracks:
+        _seed_track(settings, item)
+    return tracks
+
+
+def test_coverage_fetch_limit_caps_attempts(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    _seed_missing_tracks(settings, track, 3)
+    acquirer = FakeAcquirer()
+    monkeypatch.setattr(
+        cli, "build_context", lambda: FakeContext(settings, acquirer=acquirer)
+    )
+
+    result = _invoke(["coverage", "--fetch", "--fetch-limit", "2", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert len(acquirer.requested) == 2
+    assert "Fetch limit reached: 2" in result.stderr
+    assert json.loads(result.stdout)["total"] == 3
+
+
+def test_coverage_fetch_limit_zero_fetches_all(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    tracks = _seed_missing_tracks(settings, track, 3)
+    acquirer = FakeAcquirer()
+    monkeypatch.setattr(
+        cli, "build_context", lambda: FakeContext(settings, acquirer=acquirer)
+    )
+
+    result = _invoke(["coverage", "--fetch", "--fetch-limit", "0", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert sorted(acquirer.requested) == sorted(item.spotify_id for item in tracks)
+    assert "Fetch limit reached" not in result.stderr
+    assert json.loads(result.stdout)["total"] == 3
+
+
 # ---------------------------------------------------------------------------
 # backfill / render previews
 # ---------------------------------------------------------------------------
@@ -295,6 +349,7 @@ def test_backfill_dry_run_renders_cards_without_claiming(
     monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
 ) -> None:
     settings = _settings_with_fonts(settings)
+    track = replace(track, cover_url=None)
     _seed_track(settings, track, job_kind="backfill")
     monkeypatch.setattr(cli, "build_context", lambda: FakeContext(settings))
 
@@ -318,6 +373,26 @@ def test_backfill_without_jobs_is_a_noop(
 
     assert result.exit_code == 0, result.output
     assert "No pending backfill jobs" in result.output
+
+
+def test_backfill_dry_run_skips_jobs_not_yet_available(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    settings = _settings_with_fonts(settings)
+    track = replace(track, cover_url=None)
+    _seed_track(
+        settings,
+        track,
+        job_kind="backfill",
+        available_at="2999-01-01T00:00:00+00:00",
+    )
+    monkeypatch.setattr(cli, "build_context", lambda: FakeContext(settings))
+
+    result = _invoke(["backfill", "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert "No pending backfill jobs" in result.output
+    assert not list((settings.state_dir / "preview").glob("backfill-*.png"))
 
 
 def test_render_dry_run_three(monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path) -> None:
@@ -390,6 +465,7 @@ def test_publish_dry_run_renders_next_job_without_sending(
     monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
 ) -> None:
     settings = _settings_with_fonts(settings)
+    track = replace(track, cover_url=None)
     _seed_track(settings, track, job_kind="backfill")
     monkeypatch.setattr(cli, "build_context", lambda: FakeContext(settings))
 
@@ -632,6 +708,47 @@ def test_scan_preserves_an_existing_match(
     assert row is not None and row["matched_spotify_id"] == track.spotify_id
 
 
+def test_scan_does_not_resurrect_a_soft_deleted_file(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    audio = _write_wav(settings.inbox_dir / "deleted.wav")
+    created_at = "2024-01-02T03:04:05+00:00"
+    deleted_at = "2026-01-01T00:00:00+00:00"
+
+    async def seed() -> None:
+        db = Database(settings.db_path)
+        await db.connect()
+        await db.migrate()
+        try:
+            await db.upsert_track(track)
+            await db.upsert_file(
+                AudioFile(
+                    path=audio,
+                    matched_spotify_id=track.spotify_id,
+                    created_at=created_at,
+                    deleted_at=deleted_at,
+                )
+            )
+        finally:
+            await db.close()
+
+    asyncio.run(seed())
+    monkeypatch.setattr(cli, "build_context", lambda: FakeContext(settings))
+
+    result = _invoke(["scan"])
+
+    assert result.exit_code == 0, result.output
+    row = _query_one(
+        settings,
+        "SELECT matched_spotify_id, created_at, deleted_at FROM files WHERE path=?",
+        (str(audio),),
+    )
+    assert row is not None
+    assert row["matched_spotify_id"] == track.spotify_id
+    assert row["created_at"] == created_at
+    assert row["deleted_at"] == deleted_at
+
+
 # ---------------------------------------------------------------------------
 # doctor / backup / run
 # ---------------------------------------------------------------------------
@@ -666,6 +783,29 @@ def test_doctor_reports_checks_and_exits_zero(
     ):
         assert line in result.output
     assert "0 failure" in result.output
+
+
+def test_doctor_prod_enabled_is_ok_not_warning(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    settings = _settings_with_fonts(settings).model_copy(
+        update={"prod_enabled": True}
+    )
+    monkeypatch.setattr(cli, "get_settings", lambda: settings)
+
+    async def fake_admin(_settings: Settings) -> cli.Check:
+        return cli.Check("channel admin", True, "ok")
+
+    monkeypatch.setattr(cli, "_check_channel_admin", fake_admin)
+    _patch_doctor_tools(monkeypatch)
+
+    result = _invoke(["doctor"])
+
+    assert result.exit_code == 0, result.output
+    assert "[ok] config" in result.output
+    assert "PROD_ENABLED is on" in result.output
+    assert "[warn] config" not in result.output
+    assert "0 warning" in result.output
 
 
 def test_doctor_fails_on_missing_fonts(
@@ -741,16 +881,25 @@ def test_disk_check_warns_below_two_gb(
     assert "GB free" in check.detail
 
 
-def _install_fake_bot(monkeypatch: pytest.MonkeyPatch, member: Any) -> None:
+def _install_fake_bot(
+    monkeypatch: pytest.MonkeyPatch,
+    member: Any = None,
+    *,
+    error: Exception | None = None,
+) -> None:
     class FakeBot:
-        def __init__(self, token: str) -> None:
+        def __init__(self, token: str, session: Any = None) -> None:
             self.token = token
+            self._provided_session = session
             self.session = SimpleNamespace(close=self.close)
 
         async def close(self) -> None:
-            return None
+            if self._provided_session is not None:
+                await self._provided_session.close()
 
         async def get_me(self) -> Any:
+            if error is not None:
+                raise error
             return SimpleNamespace(id=42, username="test_bot")
 
         async def get_chat_member(self, chat_id: int, user_id: int) -> Any:
@@ -802,6 +951,55 @@ def test_channel_admin_check_requires_delete_permission(
 
     assert check.ok is False
     assert "delete" in check.detail
+
+
+def test_channel_admin_network_error_is_a_warning(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    error = TelegramNetworkError(
+        SimpleNamespace(__api_method__="getMe"), "offline"
+    )
+    _install_fake_bot(monkeypatch, None, error=error)
+
+    check = asyncio.run(cli._check_channel_admin(settings))
+
+    assert check.ok is True
+    assert check.warning is True
+    assert "could not verify" in check.detail
+
+
+def test_make_bot_uses_local_bot_api_session(settings: Settings) -> None:
+    local = settings.model_copy(
+        update={
+            "tg_bot_token": SecretStr("123456:test-token"),
+            "use_local_bot_api": True,
+            "local_bot_api_url": "http://telegram-bot-api:8081",
+        }
+    )
+
+    bot = cli._make_bot(local)
+
+    try:
+        assert isinstance(bot.session, AiohttpSession)
+        assert "telegram-bot-api:8081" in bot.session.api.base
+    finally:
+        asyncio.run(bot.session.close())
+
+
+def test_make_bot_uses_public_api_when_local_disabled(settings: Settings) -> None:
+    public = settings.model_copy(
+        update={
+            "tg_bot_token": SecretStr("123456:test-token"),
+            "use_local_bot_api": False,
+        }
+    )
+
+    bot = cli._make_bot(public)
+
+    try:
+        assert "api.telegram.org" in bot.session.api.base
+    finally:
+        asyncio.run(bot.session.close())
 
 
 def test_backup_writes_a_database_copy(

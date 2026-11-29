@@ -23,8 +23,10 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import typer
 from aiogram import Bot
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.telegram import TelegramAPIServer
 from aiogram.enums import ChatMemberStatus
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramNetworkError
 from PIL import ImageFont
 from pydantic import ValidationError
 
@@ -111,12 +113,23 @@ class CliContext:
     def sender(self) -> TelegramSender:
         """Build the aiogram Bot only when a command really publishes."""
         if self._sender is None:
-            self._bot = Bot(token=self.settings.tg_bot_token.get_secret_value())
+            self._bot = _make_bot(self.settings)
             self._sender = TelegramSender(self._bot, self.http, self.settings)
         return self._sender
 
     def poller(self) -> SpotifyPoller:
         return SpotifyPoller(self.db, self.spotify, self.settings)
+
+
+def _make_bot(settings: Settings) -> Bot:
+    """Build a Bot against the local Bot API when configured."""
+    token = settings.tg_bot_token.get_secret_value()
+    if settings.use_local_bot_api:
+        session = AiohttpSession(
+            api=TelegramAPIServer.from_base(settings.local_bot_api_url)
+        )
+        return Bot(token=token, session=session)
+    return Bot(token=token)
 
 
 def build_context() -> CliContext:
@@ -213,6 +226,11 @@ async def _auth(ctx: CliContext) -> None:
     code = _auth_code(raw, state)
     tokens = await exchange_code(ctx.settings, code, pkce.verifier, ctx.http)
     await ctx.auth.save_tokens(tokens)
+    try:
+        os.chmod(ctx.settings.db_path, 0o600)
+    except OSError:
+        # Windows and some mounted filesystems cannot express 0600.
+        pass
     typer.echo("Spotify tokens saved. The refresh token survives restarts.")
     if not tokens.refresh_token:
         typer.echo(
@@ -284,10 +302,13 @@ async def _scan(ctx: CliContext) -> None:
             skipped += 1
             continue
         previous = existing.get(path)
-        if previous is not None and previous.matched_spotify_id:
-            # Re-scanning must not wipe the match recorded by acquire/publish.
+        if previous is not None:
+            # Re-scanning must not wipe a match or resurrect a soft-deleted row.
             analyzed = replace(
-                analyzed, matched_spotify_id=previous.matched_spotify_id
+                analyzed,
+                matched_spotify_id=previous.matched_spotify_id,
+                created_at=previous.created_at,
+                deleted_at=previous.deleted_at,
             )
         await ctx.db.upsert_file(analyzed)
         count += 1
@@ -310,11 +331,22 @@ def coverage_command(
     on_disk: bool = typer.Option(
         False, "--on-disk", help="Count only files that are still on disk."
     ),
+    fetch_limit: int = typer.Option(
+        COVERAGE_FETCH_LIMIT,
+        "--fetch-limit",
+        min=0,
+        help="Missing tracks to try with --fetch (0 = all).",
+    ),
 ) -> None:
     """Report Spotify library coverage."""
     _execute(
         lambda ctx: _coverage(
-            ctx, fetch=fetch, csv=csv, as_json=as_json, on_disk=on_disk
+            ctx,
+            fetch=fetch,
+            csv=csv,
+            as_json=as_json,
+            on_disk=on_disk,
+            fetch_limit=fetch_limit,
         )
     )
 
@@ -326,9 +358,10 @@ async def _coverage(
     csv: bool,
     as_json: bool,
     on_disk: bool,
+    fetch_limit: int = COVERAGE_FETCH_LIMIT,
 ) -> None:
     if fetch:
-        await _fetch_missing(ctx, on_disk=on_disk)
+        await _fetch_missing(ctx, on_disk=on_disk, limit=fetch_limit)
 
     report = await compute_coverage(
         ctx.db,
@@ -352,7 +385,9 @@ async def _coverage(
         typer.echo(f"Missing CSV: {csv_path}")
 
 
-async def _fetch_missing(ctx: CliContext, *, on_disk: bool) -> None:
+async def _fetch_missing(
+    ctx: CliContext, *, on_disk: bool, limit: int = COVERAGE_FETCH_LIMIT
+) -> None:
     report = await compute_coverage(
         ctx.db,
         ctx.settings.active_channel_id,
@@ -366,17 +401,18 @@ async def _fetch_missing(ctx: CliContext, *, on_disk: bool) -> None:
         track.spotify_id: track
         for track in await ctx.db.get_active_tracks(ctx.settings.active_channel_id)
     }
+    candidates = report.missing if limit == 0 else report.missing[:limit]
     attempted = 0
-    for item in report.missing[:COVERAGE_FETCH_LIMIT]:
+    for item in candidates:
         track = tracks.get(item.spotify_id)
         if track is None:
             continue
         typer.echo(f"Fetching {item.artist} — {item.title} ...", err=True)
         await ctx.acquirer.acquire(track)
         attempted += 1
-    if len(report.missing) > COVERAGE_FETCH_LIMIT:
+    if limit > 0 and len(report.missing) > limit:
         typer.echo(
-            f"Fetch limit reached: {COVERAGE_FETCH_LIMIT} of "
+            f"Fetch limit reached: {limit} of "
             f"{len(report.missing)} missing tracks attempted.",
             err=True,
         )
@@ -530,10 +566,11 @@ async def _backfill_dry_run(ctx: CliContext, limit: int) -> None:
         """
         SELECT * FROM jobs
         WHERE channel_id=? AND status='pending' AND kind='backfill'
+          AND (available_at IS NULL OR available_at <= ?)
         ORDER BY priority DESC, order_key ASC, created_at ASC, id ASC
         LIMIT ?
         """,
-        (ctx.settings.active_channel_id, limit),
+        (ctx.settings.active_channel_id, utcnow_iso(), limit),
     )
     if not rows:
         typer.echo("No pending backfill jobs.")
@@ -744,9 +781,7 @@ def _settings_check(settings: Settings) -> Check:
     mode = "PROD" if settings.prod_enabled else "test"
     detail = f"active channel {settings.active_channel_id} ({mode})"
     if settings.prod_enabled:
-        return Check(
-            "config", True, f"{detail}; PROD_ENABLED is on", warning=True
-        )
+        detail += "; PROD_ENABLED is on"
     return Check("config", True, detail)
 
 
@@ -830,7 +865,7 @@ async def _check_channel_admin(settings: Settings) -> Check:
             "channel admin", True, "skipped: no bot token", warning=True
         )
     try:
-        bot = Bot(token=token)
+        bot = _make_bot(settings)
     except Exception as exc:  # noqa: BLE001 - any invalid token is a check failure
         return Check("channel admin", False, f"invalid bot token: {exc}")
     try:
@@ -865,6 +900,13 @@ async def _check_channel_admin(settings: Settings) -> Check:
             "channel admin",
             True,
             f"{handle} can post in {settings.active_channel_id}",
+        )
+    except TelegramNetworkError as exc:
+        return Check(
+            "channel admin",
+            True,
+            f"could not verify: {exc}",
+            warning=True,
         )
     except TelegramAPIError as exc:
         return Check("channel admin", False, f"Telegram API error: {exc}")
