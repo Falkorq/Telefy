@@ -22,6 +22,7 @@ from spotify_bot.audio.providers.streamrip import StreamripProvider
 from spotify_bot.audio.providers.ytdlp import YtDlpProvider
 from spotify_bot.config import Settings
 from spotify_bot.db import Database
+from spotify_bot.telegram import bot as bot_module
 from spotify_bot.telegram.bot import (
     build_bot,
     build_provider_chain,
@@ -442,6 +443,117 @@ def test_module_entrypoint_routes_run_to_the_bot(monkeypatch: Any) -> None:
     entrypoint.main()
 
     assert started == ["settings"]
+
+
+async def test_run_bot_recovers_before_first_poll(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[str] = []
+    health = SimpleNamespace(last_error=None)
+
+    class FakeScheduler:
+        async def startup_recovery(self) -> None:
+            events.append("startup_recovery")
+
+        async def poll_tick(self) -> None:
+            events.append("poll_tick")
+
+        def start(self) -> None:
+            events.append("scheduler.start")
+
+        def shutdown(self) -> None:
+            events.append("scheduler.shutdown")
+
+    class FakeDispatcher:
+        async def start_polling(self, bot: Any) -> None:
+            events.append("polling")
+
+    class FakeBot:
+        def __init__(self) -> None:
+            self.session = SimpleNamespace(close=self._close)
+
+        async def _close(self) -> None:
+            events.append("bot.close")
+
+    class FakeHttp:
+        async def aclose(self) -> None:
+            events.append("http.close")
+
+    class FakeDatabase:
+        def __init__(self, path: Any) -> None:
+            self.path = path
+
+        async def connect(self) -> None:
+            events.append("db.connect")
+
+        async def migrate(self) -> None:
+            events.append("db.migrate")
+
+        async def close(self) -> None:
+            events.append("db.close")
+
+    class FakeSender:
+        async def notify_owner(self, text: str) -> None:
+            events.append("notify_owner")
+
+    class FakeRunner:
+        async def cleanup(self) -> None:
+            events.append("health.cleanup")
+
+    runtime = SimpleNamespace(
+        scheduler=FakeScheduler(),
+        health=health,
+        dispatcher=FakeDispatcher(),
+    )
+
+    async def fake_startup_checks(*args: Any, **kwargs: Any) -> None:
+        events.append("startup_checks")
+
+    async def fake_start_health_server(state: Any) -> FakeRunner:
+        assert state is health
+        events.append("health.start")
+        return FakeRunner()
+
+    async def fake_drop_webhook(bot: Any) -> None:
+        events.append("drop_webhook")
+
+    monkeypatch.setattr(bot_module, "Database", FakeDatabase)
+    monkeypatch.setattr(
+        bot_module.httpx,
+        "AsyncClient",
+        lambda **kwargs: FakeHttp(),
+    )
+    monkeypatch.setattr(bot_module, "build_bot", lambda settings: FakeBot())
+    monkeypatch.setattr(
+        bot_module, "TelegramSender", lambda *args, **kwargs: FakeSender()
+    )
+    monkeypatch.setattr(
+        bot_module, "build_runtime", lambda *args, **kwargs: runtime
+    )
+    monkeypatch.setattr(bot_module, "_startup_checks", fake_startup_checks)
+    monkeypatch.setattr(
+        bot_module, "start_health_server", fake_start_health_server
+    )
+    monkeypatch.setattr(bot_module, "_drop_webhook", fake_drop_webhook)
+
+    await bot_module._run_bot(settings)
+
+    assert events == [
+        "db.connect",
+        "db.migrate",
+        "startup_checks",
+        "startup_recovery",
+        "poll_tick",
+        "scheduler.start",
+        "health.start",
+        "drop_webhook",
+        "polling",
+        "scheduler.shutdown",
+        "health.cleanup",
+        "bot.close",
+        "http.close",
+        "db.close",
+    ]
 
 
 async def test_channel_creator_has_access() -> None:

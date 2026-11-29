@@ -367,9 +367,10 @@ async def _run_bot(settings: Settings) -> None:
         scheduler = runtime.scheduler
 
         await _startup_checks(bot, settings, sender)
-        # Reconcile ingests stranded by a crash before the first poll, then
-        # take the initial Spotify snapshot before accepting new updates.
-        await scheduler.reconcile_manual_ingests()
+        # Recover crash state (processing jobs, orphan photos, stale ingests)
+        # explicitly before the first poll/publish; the APScheduler one-shot is
+        # only a backstop, not the ordering guarantee.
+        await scheduler.startup_recovery()
         await scheduler.poll_tick()
         if runtime.health.last_error is not None:
             await sender.notify_owner(
