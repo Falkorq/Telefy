@@ -265,6 +265,20 @@ class Database:
         row = await self.fetch_one("SELECT value FROM runtime_state WHERE key=?", (key,))
         return row["value"] if row is not None else default
 
+    async def get_auth(self, key: str) -> str | None:
+        """Return a secret value from the ``auth`` table, if present."""
+        row = await self.fetch_one("SELECT value FROM auth WHERE key=?", (key,))
+        return row["value"] if row is not None else None
+
+    async def set_auth(self, key: str, value: str) -> None:
+        """Insert or update a secret value in the ``auth`` table."""
+        await self.execute(
+            "INSERT INTO auth (key, value, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value, "
+            "updated_at=excluded.updated_at",
+            (key, value, utcnow_iso()),
+        )
+
     async def upsert_track(self, track: Track) -> None:
         await self.execute(
             """
