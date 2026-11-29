@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Collection, Sequence
+from collections.abc import AsyncIterator, Sequence
+from collections.abc import Collection as AbcCollection
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
@@ -24,6 +25,7 @@ from .models import (
     TrackSource,
     utcnow_iso,
 )
+from .models import Collection as CollectionModel
 
 MIGRATION_1 = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -152,7 +154,30 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_file_unique
   ON posts(channel_id, file_unique_id) WHERE file_unique_id IS NOT NULL;
 """
 
-MIGRATIONS: tuple[str, ...] = (MIGRATION_1,)
+MIGRATION_2 = """
+CREATE TABLE IF NOT EXISTS collections (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL,
+  name TEXT NOT NULL,
+  owner_name TEXT,
+  image_url TEXT,
+  track_count INTEGER,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  backfill_pending INTEGER NOT NULL DEFAULT 0,
+  added_at TEXT NOT NULL,
+  last_polled_at TEXT,
+  last_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_collections_enabled ON collections(enabled);
+"""
+
+MIGRATIONS: tuple[str, ...] = (MIGRATION_1, MIGRATION_2)
+
+COLLECTIONS_BOOTSTRAP_KEY = "collections_bootstrapped"
+LIKED_COLLECTION_ID = "liked"
+LIKED_COLLECTION_NAME = "Избранное"
+PLAYLIST_PLACEHOLDER_NAME = "Плейлист"
 
 DB_FILE_MODE = 0o600
 STATE_DIR_MODE = 0o700
@@ -179,6 +204,9 @@ class Database:
         self._conn: aiosqlite.Connection | None = None
         self._write_lock = asyncio.Lock()
         self._tx_owner: asyncio.Task[Any] | None = None
+        # Shared by every SpotifyPoller built on this DB so an owner
+        # "sync now" cannot overlap with the scheduler's poll tick.
+        self.poll_lock = asyncio.Lock()
 
     @property
     def connection(self) -> aiosqlite.Connection:
@@ -385,6 +413,210 @@ class Database:
             (key, value, utcnow_iso()),
         )
 
+    async def list_collections(
+        self, enabled_only: bool = False
+    ) -> list[CollectionModel]:
+        """Return collections with liked first, then playlists by add time."""
+        sql = "SELECT * FROM collections"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += (
+            " ORDER BY CASE kind WHEN 'liked' THEN 0 ELSE 1 END, "
+            "added_at, id"
+        )
+        rows = await self.fetch_all(sql)
+        return [self._collection_from_row(row) for row in rows]
+
+    async def get_collection(self, collection_id: str) -> CollectionModel | None:
+        row = await self.fetch_one(
+            "SELECT * FROM collections WHERE id=?", (collection_id,)
+        )
+        return self._collection_from_row(row) if row is not None else None
+
+    async def upsert_collection(self, collection: CollectionModel) -> None:
+        """Insert a collection or refresh its metadata.
+
+        The original ``added_at`` and a previously recorded ``last_polled_at``
+        survive updates; ``enabled`` and ``backfill_pending`` follow the
+        supplied model.
+        """
+        await self.execute(
+            """
+            INSERT INTO collections (
+              id, kind, name, owner_name, image_url, track_count, enabled,
+              backfill_pending, added_at, last_polled_at, last_error
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              kind=excluded.kind,
+              name=CASE WHEN excluded.name <> '' THEN excluded.name
+                        ELSE collections.name END,
+              owner_name=COALESCE(excluded.owner_name, collections.owner_name),
+              image_url=COALESCE(excluded.image_url, collections.image_url),
+              track_count=COALESCE(excluded.track_count, collections.track_count),
+              enabled=excluded.enabled,
+              backfill_pending=excluded.backfill_pending,
+              last_polled_at=COALESCE(
+                excluded.last_polled_at, collections.last_polled_at
+              ),
+              last_error=excluded.last_error
+            """,
+            (
+                collection.id,
+                collection.kind,
+                collection.name,
+                collection.owner_name,
+                collection.image_url,
+                collection.track_count,
+                int(collection.enabled),
+                int(collection.backfill_pending),
+                collection.added_at,
+                collection.last_polled_at,
+                collection.last_error,
+            ),
+        )
+
+    async def set_collection_enabled(
+        self,
+        collection_id: str,
+        enabled: bool,
+        *,
+        backfill_pending: bool | None = None,
+    ) -> CollectionModel | None:
+        """Toggle a collection; enabling also clears the previous error."""
+        pending = None if backfill_pending is None else int(backfill_pending)
+        await self.execute(
+            """
+            UPDATE collections SET
+              enabled=?,
+              backfill_pending=CASE WHEN ? IS NULL THEN backfill_pending
+                                    ELSE ? END,
+              last_error=CASE WHEN ?=1 THEN NULL ELSE last_error END
+            WHERE id=?
+            """,
+            (int(enabled), pending, pending, int(enabled), collection_id),
+        )
+        return await self.get_collection(collection_id)
+
+    async def set_collection_backfill(
+        self, collection_id: str, pending: bool
+    ) -> None:
+        await self.execute(
+            "UPDATE collections SET backfill_pending=? WHERE id=?",
+            (int(pending), collection_id),
+        )
+
+    async def mark_collection_polled(
+        self,
+        collection_id: str,
+        *,
+        name: str | None = None,
+        owner_name: str | None = None,
+        image_url: str | None = None,
+        track_count: int | None = None,
+    ) -> None:
+        """Record a successful poll and clear the pending backfill flag."""
+        await self.execute(
+            """
+            UPDATE collections SET
+              name=COALESCE(?, name),
+              owner_name=COALESCE(?, owner_name),
+              image_url=COALESCE(?, image_url),
+              track_count=COALESCE(?, track_count),
+              backfill_pending=0,
+              last_polled_at=?,
+              last_error=NULL
+            WHERE id=?
+            """,
+            (
+                name,
+                owner_name,
+                image_url,
+                track_count,
+                utcnow_iso(),
+                collection_id,
+            ),
+        )
+
+    async def set_collection_error(self, collection_id: str, error: str) -> None:
+        await self.execute(
+            "UPDATE collections SET last_error=? WHERE id=?",
+            (error[:1000], collection_id),
+        )
+
+    async def deactivate_collection_sources(self, collection_id: str) -> int:
+        """Mark every Spotify source belonging to one collection inactive."""
+        async with self.transaction(), self.connection.execute(
+            """
+            UPDATE track_sources SET active=0
+            WHERE collection_id=? AND active=1
+              AND collection_type IN ('liked', 'playlist')
+            """,
+            (collection_id,),
+        ) as cursor:
+            changed = cursor.rowcount
+        return int(changed) if changed and changed > 0 else 0
+
+    async def count_active_tracks(self) -> int:
+        """Distinct tracks that still have at least one active source."""
+        value = await self.scalar(
+            "SELECT COUNT(DISTINCT spotify_id) FROM track_sources WHERE active=1"
+        )
+        return int(value or 0)
+
+    async def count_collection_tracks(self, collection_id: str) -> int:
+        """Active track sources belonging to one collection."""
+        value = await self.scalar(
+            """
+            SELECT COUNT(*) FROM track_sources
+            WHERE collection_id=? AND active=1
+              AND collection_type IN ('liked', 'playlist')
+            """,
+            (collection_id,),
+        )
+        return int(value or 0)
+
+    async def bootstrap_collections(
+        self, playlist_ids: Sequence[str]
+    ) -> bool:
+        """Seed ``liked`` and configured playlists exactly once per database.
+
+        Returns ``True`` when this call performed the bootstrap. The marker
+        lives in ``runtime_state`` so removing a seeded playlist later never
+        re-adds it.
+        """
+        async with self.transaction():
+            marker = await self.scalar(
+                "SELECT value FROM runtime_state WHERE key=?",
+                (COLLECTIONS_BOOTSTRAP_KEY,),
+            )
+            if marker == "1":
+                return False
+
+            now = utcnow_iso()
+            await self.execute(
+                """
+                INSERT OR IGNORE INTO collections (
+                  id, kind, name, enabled, backfill_pending, added_at
+                ) VALUES (?, 'liked', ?, 1, 1, ?)
+                """,
+                (LIKED_COLLECTION_ID, LIKED_COLLECTION_NAME, now),
+            )
+            for playlist_id in dict.fromkeys(
+                item.strip() for item in playlist_ids if item.strip()
+            ):
+                if playlist_id == LIKED_COLLECTION_ID:
+                    continue
+                await self.execute(
+                    """
+                    INSERT OR IGNORE INTO collections (
+                      id, kind, name, enabled, backfill_pending, added_at
+                    ) VALUES (?, 'playlist', ?, 1, 1, ?)
+                    """,
+                    (playlist_id, PLAYLIST_PLACEHOLDER_NAME, now),
+                )
+            await self.set_state(COLLECTIONS_BOOTSTRAP_KEY, "1")
+        return True
+
     async def upsert_track(self, track: Track) -> None:
         await self.execute(
             """
@@ -478,14 +710,22 @@ class Database:
         return [self._track_from_row(row) for row in rows]
 
     async def deactivate_missing_sources(
-        self, channel_id: int, seen: Collection[SourceKey]
+        self,
+        channel_id: int,
+        seen: AbcCollection[SourceKey],
+        *,
+        collection_ids: AbcCollection[str] | None = None,
     ) -> int:
         """Mark polled collections that disappeared from Spotify as inactive.
 
         Manual sources are never touched: they are not part of a Spotify
         response. ``channel_id`` is reserved for per-channel source sets.
+        When ``collection_ids`` is supplied, only sources from those
+        collections are considered, so a failed fetch cannot wipe a whole
+        playlist.
         """
         seen_set = set(seen)
+        included = set(collection_ids) if collection_ids is not None else None
         async with self.transaction():
             rows = await self.fetch_all(
                 "SELECT id, spotify_id, collection_type, collection_id "
@@ -495,7 +735,8 @@ class Database:
             missing = [
                 row["id"]
                 for row in rows
-                if (
+                if (included is None or row["collection_id"] in included)
+                and (
                     row["spotify_id"],
                     row["collection_type"],
                     row["collection_id"],
@@ -931,6 +1172,22 @@ class Database:
             "SELECT COUNT(*) FROM posts WHERE channel_id=?", (channel_id,)
         )
         return int(value or 0)
+
+    @staticmethod
+    def _collection_from_row(row: dict[str, Any]) -> CollectionModel:
+        return CollectionModel(
+            id=row["id"],
+            kind=row["kind"],
+            name=row["name"],
+            owner_name=row["owner_name"],
+            image_url=row["image_url"],
+            track_count=row["track_count"],
+            enabled=bool(row["enabled"]),
+            backfill_pending=bool(row["backfill_pending"]),
+            added_at=row["added_at"],
+            last_polled_at=row["last_polled_at"],
+            last_error=row["last_error"],
+        )
 
     @staticmethod
     def _track_from_row(row: dict[str, Any]) -> Track:

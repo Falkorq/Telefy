@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from spotify_bot.db import Database
+from spotify_bot.db import MIGRATIONS, Database
 from spotify_bot.models import ManualIngest, Post, TrackSource
 
 
@@ -27,6 +27,7 @@ async def test_migrate_creates_tables(tmp_path):
         "auth",
         "runtime_state",
         "schema_version",
+        "collections",
     } <= names
     assert await db.get_state("missing", "fallback") == "fallback"
     await db.close()
@@ -55,6 +56,23 @@ async def test_schema_has_required_columns(db):
     ingests = {row["name"] for row in await db.fetch_all("pragma table_info(manual_ingest)")}
     assert {"ingest_key", "update_id", "file_unique_id", "status"} <= ingests
 
+    collections = {
+        row["name"] for row in await db.fetch_all("pragma table_info(collections)")
+    }
+    assert {
+        "id",
+        "kind",
+        "name",
+        "owner_name",
+        "image_url",
+        "track_count",
+        "enabled",
+        "backfill_pending",
+        "added_at",
+        "last_polled_at",
+        "last_error",
+    } <= collections
+
 
 @pytest.mark.asyncio
 async def test_sqlite_pragmas(db):
@@ -67,7 +85,7 @@ async def test_sqlite_pragmas(db):
 async def test_migrate_is_idempotent(db):
     await db.migrate()
     await db.migrate()
-    assert await db.scalar("select count(*) from schema_version") == 1
+    assert await db.scalar("select count(*) from schema_version") == len(MIGRATIONS)
 
 
 @pytest.mark.asyncio

@@ -381,6 +381,58 @@ async def test_get_playlist_maps_name(http, respx_mock):
 
 
 @pytest.mark.asyncio
+async def test_get_playlist_maps_owner_image_count_and_url(http, respx_mock):
+    respx_mock.get(f"{API}/playlists/p1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "p1",
+                "name": "Road Trip",
+                "owner": {"display_name": "Owner"},
+                "images": [{"url": "https://i.scdn.co/image/x"}],
+                "tracks": {"total": 12},
+                "external_urls": {
+                    "spotify": "https://open.spotify.com/playlist/p1"
+                },
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    info = await client.get_playlist("p1")
+
+    assert info == PlaylistInfo(
+        id="p1",
+        name="Road Trip",
+        owner_name="Owner",
+        image_url="https://i.scdn.co/image/x",
+        track_count=12,
+        url="https://open.spotify.com/playlist/p1",
+    )
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_tolerates_missing_optional_metadata(http, respx_mock):
+    respx_mock.get(f"{API}/playlists/p1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": "p1",
+                "name": "Road Trip",
+                "owner": {},
+                "images": [],
+                "tracks": {},
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    info = await client.get_playlist("p1")
+
+    assert info == PlaylistInfo(id="p1", name="Road Trip")
+
+
+@pytest.mark.asyncio
 async def test_429_honours_retry_after(http, respx_mock, monkeypatch):
     delays: list[float] = []
 
