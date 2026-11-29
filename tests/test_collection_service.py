@@ -115,6 +115,26 @@ async def test_add_playlist_rejects_bad_and_unavailable_links(
 
 
 @pytest.mark.asyncio
+async def test_add_playlist_rejects_unreadable_contents(
+    db: Database, settings: Settings
+) -> None:
+    client = FakeClient()
+    client.infos[PLAYLIST_ID] = PlaylistInfo(
+        id=PLAYLIST_ID,
+        name="Not Mine",
+        contents_available=False,
+    )
+    service = CollectionService(db, settings, client)  # type: ignore[arg-type]
+
+    with pytest.raises(PlaylistError, match="Development Mode"):
+        await service.add_playlist(
+            f"https://open.spotify.com/playlist/{PLAYLIST_ID}", 200
+        )
+
+    assert await db.get_collection(PLAYLIST_ID) is None
+
+
+@pytest.mark.asyncio
 async def test_bootstrap_seeds_liked(db: Database, settings: Settings) -> None:
     service = CollectionService(db, settings, FakeClient())  # type: ignore[arg-type]
 

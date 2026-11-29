@@ -31,6 +31,7 @@ from spotify_bot.control.contracts import (
 )
 from spotify_bot.telegram.control import (
     ControlHandlers,
+    _sync_notice,
     extract_playlist_link,
     register_control_handlers,
     rich_to_plain,
@@ -48,6 +49,11 @@ class PlainEmoji:
         return fallback if fallback is not None else glyph
 
 
+class PremiumEmoji:
+    def html(self, glyph: str, fallback: str | None = None) -> str:
+        return f'<tg-emoji emoji-id="42">{glyph}</tg-emoji>'
+
+
 class FakeBot:
     """Record every call the handlers make."""
 
@@ -58,6 +64,7 @@ class FakeBot:
         self.deleted: list[tuple[int, int]] = []
         self.answers: list[tuple[str, str | None]] = []
         self.reject_rich = False
+        self.rich_rejections_remaining = 0
         self._next_message_id = 100
 
     def _message_id(self) -> int:
@@ -68,6 +75,12 @@ class FakeBot:
         self, chat_id: int, rich_message: InputRichMessage
     ) -> SimpleNamespace:
         self.rich.append((chat_id, rich_message))
+        if self.rich_rejections_remaining > 0:
+            self.rich_rejections_remaining -= 1
+            raise TelegramBadRequest(
+                method=cast(Any, SimpleNamespace()),
+                message="custom emoji not supported",
+            )
         if self.reject_rich:
             raise TelegramBadRequest(
                 method=cast(Any, SimpleNamespace()),
@@ -323,6 +336,33 @@ async def test_playlist_link_is_added_and_synced(
     assert "Проверка" in html
 
 
+async def test_playlist_stays_saved_when_first_sync_fails(
+    handlers: ControlHandlers, control: FakeControlService
+) -> None:
+    async def broken_sync(channel_id: int) -> SyncSummary:
+        control.calls.append(("sync", channel_id))
+        raise RuntimeError("sync exploded")
+
+    control.sync = broken_sync  # type: ignore[method-assign]
+    bot = FakeBot()
+
+    await handlers.on_text(  # type: ignore[arg-type]
+        make_message(text="https://open.spotify.com/playlist/ABC123"), bot
+    )
+
+    html = rich_html(bot)
+    assert "сохранён" in html
+    assert "sync exploded" in html
+    assert "Backfill повторится" in html
+
+
+def test_sync_notice_reports_source_errors() -> None:
+    notice = _sync_notice(SyncSummary(added=1, errors=("Mix: 403",)))
+
+    assert "добавлено 1" in notice
+    assert "не удалось: Mix: 403" in notice
+
+
 async def test_spotify_uri_is_canonicalized(
     handlers: ControlHandlers, control: FakeControlService
 ) -> None:
@@ -568,7 +608,27 @@ async def test_rich_rejection_falls_back_to_text_and_main_keyboard(
         "tf:coverage",
         "tf:settings",
         "tf:pause",
+        "tf:pl:pl-1:toggle",
+        "tf:pl:pl-1:remove",
     } <= callbacks
+
+
+async def test_rich_rejection_retries_without_custom_emoji(
+    settings: Settings, control: FakeControlService
+) -> None:
+    emoji = cast(EmojiResolver, PremiumEmoji())
+    renderer = PanelRenderer(emoji, settings)
+    handlers = ControlHandlers(control, settings, renderer, emoji)
+    bot = FakeBot()
+    bot.rich_rejections_remaining = 1
+
+    await handlers.on_start(make_message(text="/start"), bot)  # type: ignore[arg-type]
+
+    assert len(bot.rich) == 2
+    assert "<tg-emoji" in (bot.rich[0][1].html or "")
+    assert "<tg-emoji" not in (bot.rich[1][1].html or "")
+    assert 'data="tf:pl:pl-1:toggle"' in (bot.rich[1][1].html or "")
+    assert bot.messages == []
 
 
 async def test_fallback_keyboard_uses_resume_when_paused(

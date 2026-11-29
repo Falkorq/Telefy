@@ -16,6 +16,7 @@ from .backup import backup_database
 from .config import Settings
 from .db import Database
 from .models import Job, Post, utcnow_iso
+from .pause import PauseGate, PublishPaused
 from .publish import SENDING_KEY_PREFIX, parse_sending_state, post_from_sending_state
 from .queue import JobQueue
 from .telegram.health import HealthState
@@ -61,6 +62,7 @@ class Scheduler:
         settings: Settings,
         health: HealthState,
         clock: Callable[[], float] = time.time,
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self.db = db
         self.queue = queue
@@ -69,12 +71,13 @@ class Scheduler:
         self.settings = settings
         self.health = health
         self.clock = clock
+        self.pause_gate = pause_gate or PauseGate(db)
         self.channel_id = settings.active_channel_id
         self._scheduler: AsyncIOScheduler | None = None
 
     async def publish_tick(self) -> None:
         self._touch()
-        if await self.db.get_state("control:paused", "0") == "1":
+        if await self.pause_gate.is_paused():
             self.health.last_error = None
             return
         try:
@@ -370,6 +373,9 @@ class Scheduler:
     async def _publish_due_job(self) -> None:
         now = self._now()
 
+        if await self.pause_gate.is_paused():
+            return
+
         job = await self.queue.claim(self.channel_id, kind="manual")
         if job is not None:
             await self._publish_one(job)
@@ -384,6 +390,8 @@ class Scheduler:
             claimed_any = False
             batch = max(1, self.settings.backfill_batch_size)
             for _ in range(batch):
+                if await self.pause_gate.is_paused():
+                    break
                 job = await self.queue.claim(self.channel_id, kind="backfill")
                 if job is None:
                     break
@@ -406,6 +414,8 @@ class Scheduler:
             await self._last_at("last_steady_at"),
             self.settings.steady_interval_h * 3600,
         ):
+            if await self.pause_gate.is_paused():
+                return
             job = await self.queue.claim(self.channel_id, kind="steady")
             if job is not None and await self._publish_one(job):
                 await self._set_last("last_steady_at", now)
@@ -414,6 +424,11 @@ class Scheduler:
         """Publish one job; job-level failures are not scheduler failures."""
         try:
             await self.publish.publish_job(job)
+        except PublishPaused:
+            # The publisher returned the job to ``pending``. Neither a cadence
+            # timestamp nor an error is recorded for a user-requested pause.
+            logger.info("publish job %s paused before send", job.id)
+            return False
         except Exception:
             logger.warning(
                 "publish job %s failed; PublishService logged and notified",

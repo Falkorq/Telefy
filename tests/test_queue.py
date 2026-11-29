@@ -35,6 +35,15 @@ async def queue(
 ) -> JobQueue:
     for track in (track_a, track_b, track_c):
         await db.upsert_track(track)
+        await db.upsert_source(
+            TrackSource(
+                spotify_id=track.spotify_id,
+                collection_type="liked",
+                collection_id="liked",
+                collection_name="Избранное",
+                position=1,
+            )
+        )
     return JobQueue(db)
 
 
@@ -55,6 +64,16 @@ async def test_manual_has_priority(
     assert job.priority == 100
     assert job.raw_message_id == 5
     assert await db.scalar("select count(*) from jobs") == 1
+
+
+@pytest.mark.asyncio
+async def test_claim_skips_scheduled_job_without_active_source(
+    queue: JobQueue, db: Database, track_a: Track
+) -> None:
+    await queue.enqueue_scheduled(200, track_a, "backfill", 1)
+    await db.execute("UPDATE track_sources SET active=0 WHERE spotify_id='sp'")
+
+    assert await queue.claim(200) is None
 
 
 @pytest.mark.asyncio
@@ -86,6 +105,15 @@ async def test_claim_orders_priority_then_order_key(
     for order_key in (5, 1, 3):
         spotify_id = f"t-{order_key}"
         await db.upsert_track(Track(spotify_id=spotify_id, title=spotify_id, artist="A"))
+        await db.upsert_source(
+            TrackSource(
+                spotify_id=spotify_id,
+                collection_type="liked",
+                collection_id="liked",
+                collection_name="Избранное",
+                position=1,
+            )
+        )
         await db.enqueue_job(
             channel_id=200,
             spotify_id=spotify_id,
@@ -257,6 +285,7 @@ async def test_cancel_inactive_only_cancels_scheduled(
     manual_id = await queue.enqueue_manual(
         200, None, None, "file-x", raw_chat_id=200, raw_message_id=9
     )
+    await db.execute("UPDATE track_sources SET active=0")
 
     cancelled = await queue.cancel_inactive(200)
 
@@ -287,6 +316,7 @@ async def test_cancel_inactive_keeps_tracks_with_active_sources(
     )
     await queue.enqueue_scheduled(200, track_a, "backfill", 1)
     await queue.enqueue_scheduled(200, track_b, "steady", 2)
+    await db.execute("UPDATE track_sources SET active=0 WHERE spotify_id='sp'")
 
     cancelled = await queue.cancel_inactive(200)
 
@@ -301,6 +331,7 @@ async def test_enqueue_scheduled_requeues_cancelled_job(
     queue: JobQueue, db: Database, track_a: Track
 ) -> None:
     await queue.enqueue_scheduled(200, track_a, "backfill", 1)
+    await db.execute("UPDATE track_sources SET active=0")
     await queue.cancel_inactive(200)
     assert await db.scalar("select status from jobs") == "cancelled"
 

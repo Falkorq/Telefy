@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from dataclasses import dataclass
 
 from ..config import Settings
 from ..control.contracts import CoverageSummary, DashboardData
@@ -54,6 +55,71 @@ def _missing_label(primary: str, secondary: str) -> str:
     return primary or secondary or "Без названия"
 
 
+@dataclass(frozen=True)
+class PanelAction:
+    """One action rendered both as a rich button and an inline button."""
+
+    label: str
+    callback_data: str
+    style: str | None = None
+    glyph: str | None = None
+    fallback_glyph: str | None = None
+
+
+def dashboard_action_rows(
+    data: DashboardData,
+) -> tuple[tuple[PanelAction, ...], ...]:
+    """Single source of truth for rich buttons and the plain fallback."""
+    main = [
+        PanelAction("Плейлист", "tf:add", "primary", "+"),
+        PanelAction("Избранное", "tf:likes", glyph="♥"),
+        PanelAction("Проверить", "tf:sync", glyph="↻"),
+        PanelAction("Coverage", "tf:coverage", glyph="📊"),
+        PanelAction("Настройки", "tf:settings", glyph="⚙️", fallback_glyph="⚙"),
+        (
+            PanelAction(
+                "Продолжить",
+                "tf:resume",
+                "success",
+                "▶️",
+                "▶",
+            )
+            if data.paused
+            else PanelAction("Пауза", "tf:pause", "danger", "⏸️", "⏸")
+        ),
+    ]
+    rows: list[tuple[PanelAction, ...]] = [
+        (main[0], main[1]),
+        (main[2], main[3]),
+        (main[4], main[5]),
+    ]
+    for collection in data.collections:
+        if collection.kind != "playlist":
+            continue
+        enabled = collection.enabled
+        glyph = "⏸️" if enabled else "▶️"
+        fallback = "⏸" if enabled else "▶"
+        rows.append(
+            (
+                PanelAction(
+                    _truncate(_display_name(collection.name)),
+                    f"tf:pl:{collection.id}:toggle",
+                    "danger" if enabled else "success",
+                    glyph,
+                    fallback,
+                ),
+                PanelAction(
+                    "Удалить",
+                    f"tf:pl:{collection.id}:remove",
+                    "danger",
+                    "🗑️",
+                    "🗑",
+                ),
+            )
+        )
+    return tuple(rows)
+
+
 class PanelRenderer:
     """Build rich HTML panels and their action buttons."""
 
@@ -77,54 +143,24 @@ class PanelRenderer:
     def _row(self, *buttons: str) -> str:
         return "<tg-button-row>" + "".join(buttons) + "</tg-button-row>"
 
-    def _main_rows(self, paused: bool) -> list[str]:
-        add = self._button(
-            "tf:add", f"{self.emoji.html('+')} Плейлист", style="primary"
+    def _action_button(self, action: PanelAction) -> str:
+        label = _escape(action.label)
+        if action.glyph:
+            label = (
+                f"{self.emoji.html(action.glyph, action.fallback_glyph)} "
+                f"{label}"
+            )
+        return self._button(
+            action.callback_data,
+            label,
+            style=action.style,
         )
-        likes = self._button("tf:likes", f"{self.emoji.html('♥')} Избранное")
-        sync = self._button("tf:sync", f"{self.emoji.html('↻')} Проверить")
-        coverage = self._button("tf:coverage", "Coverage")
-        settings = self._button("tf:settings", "Настройки")
-        if paused:
-            pause = self._button(
-                "tf:resume",
-                "Продолжить",
-                style="success",
-            )
-        else:
-            pause = self._button(
-                "tf:pause",
-                "Пауза",
-                style="danger",
-            )
-        return [
-            self._row(add, likes),
-            self._row(sync, coverage),
-            self._row(settings, pause),
-        ]
 
-    def _playlist_rows(self, collections: tuple[Collection, ...]) -> list[str]:
-        rows: list[str] = []
-        for collection in collections:
-            if collection.kind != "playlist":
-                continue
-            enabled = collection.enabled
-            icon = "⏸️" if enabled else "▶️"
-            fallback = "⏸" if enabled else "▶"
-            name = _escape(_truncate(_display_name(collection.name)))
-            toggle_label = f"{self.emoji.html(icon, fallback)} {name}"
-            toggle = self._button(
-                f"tf:pl:{collection.id}:toggle",
-                toggle_label,
-                style="danger" if enabled else "success",
-            )
-            remove = self._button(
-                f"tf:pl:{collection.id}:remove",
-                f"{self.emoji.html('🗑️', '🗑')} Удалить",
-                style="danger",
-            )
-            rows.append(self._row(toggle, remove))
-        return rows
+    def _action_rows(self, data: DashboardData) -> list[str]:
+        return [
+            self._row(*(self._action_button(action) for action in row))
+            for row in dashboard_action_rows(data)
+        ]
 
     def dashboard(self, data: DashboardData, notice: str | None = None) -> str:
         """Main panel: status, source table and every action."""
@@ -165,8 +201,15 @@ class PanelRenderer:
             f"<p>{self.emoji.html('📦')} Опубликовано: "
             f"<b>{data.posted}</b> из <b>{data.total_tracks}</b></p>"
         )
-        lines.extend(self._main_rows(data.paused))
-        lines.extend(self._playlist_rows(data.collections))
+        for collection in data.collections:
+            if not collection.last_error:
+                continue
+            lines.append(
+                f"<blockquote>{self.emoji.html('⚠️', '⚠')} "
+                f"<b>{_escape(_display_name(collection.name))}</b>: "
+                f"{_escape(collection.last_error[:300])}</blockquote>"
+            )
+        lines.extend(self._action_rows(data))
         return "\n".join(lines)
 
     def add_prompt(self) -> str:

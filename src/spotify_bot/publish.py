@@ -21,6 +21,7 @@ from .card.layout import CardData
 from .config import Settings
 from .db import Database
 from .models import AudioFile, Job, JobStatus, Post, Track, TrackSource, utcnow_iso
+from .pause import PauseGate, PublishPaused
 from .queue import JobQueue
 from .spotify.matcher import MAX_DURATION_DIFF_S, duration_diff_s
 from .telegram.sender import TelegramSender
@@ -144,6 +145,7 @@ class PublishService:
         settings: Settings,
         http: httpx.AsyncClient,
         queue: JobQueue | None = None,
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self.db = db
         self.acquirer = acquirer
@@ -152,6 +154,7 @@ class PublishService:
         self.settings = settings
         self.http = http
         self.queue = queue if queue is not None else JobQueue(db)
+        self.pause_gate = pause_gate or PauseGate(db)
 
     @staticmethod
     def track_from_file(file: AudioFile) -> Track:
@@ -180,6 +183,12 @@ class PublishService:
                 )
                 await self._finish_duplicate(job, existing, orphan_key)
                 return existing
+
+            # Do the cheap pause check before downloading/transcoding audio;
+            # the send itself is guarded atomically below as well.
+            if await self.pause_gate.is_paused():
+                await self._release_paused(job)
+                raise PublishPaused("публикация приостановлена")
 
             track = await self._resolve_track(job)
             audio_source = await self._resolve_audio(job, track)
@@ -306,17 +315,18 @@ class PublishService:
                 )
                 await self._write_sending(job_id, sending)
 
-            link = await self.sender.send_post(
-                channel_id,
-                card_path,
-                audio_path,
-                cover,
-                track,
-                raw_chat_id=job.raw_chat_id,
-                raw_message_id=job.raw_message_id,
-                on_photo_sent=mark_photo,
-                on_audio_sent=mark_audio,
-            )
+            async with self.pause_gate.sending():
+                link = await self.sender.send_post(
+                    channel_id,
+                    card_path,
+                    audio_path,
+                    cover,
+                    track,
+                    raw_chat_id=job.raw_chat_id,
+                    raw_message_id=job.raw_message_id,
+                    on_photo_sent=mark_photo,
+                    on_audio_sent=mark_audio,
+                )
             post = Post(
                 channel_id=channel_id,
                 post_key=post_key,
@@ -332,6 +342,9 @@ class PublishService:
                 job, stored, audio_path, final_file, track, link.url
             )
             return stored
+        except PublishPaused:
+            await self._release_paused(job)
+            raise
         except Exception as exc:
             logger.exception("publish job %s failed", job_id)
             try:
@@ -518,6 +531,16 @@ class PublishService:
             )
         except Exception:
             logger.warning("could not notify owner", exc_info=True)
+
+    async def _release_paused(self, job: Job) -> None:
+        """Leave a paused job pending; no attempt, error or cadence change."""
+        if job.id is not None:
+            try:
+                await self.db.release_job(job.id)
+            except Exception:
+                logger.warning(
+                    "could not release paused job %s", job.id, exc_info=True
+                )
 
     async def _record_failure(
         self,

@@ -64,6 +64,7 @@ class Collection:
     added_at: str = field(default_factory=utcnow_iso)
     last_polled_at: str | None = None
     last_error: str | None = None
+    revision: int = 0
 
 
 @dataclass(frozen=True, kw_only=True)

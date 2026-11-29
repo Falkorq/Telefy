@@ -25,6 +25,7 @@ from ..control.service import CollectionService
 from ..db import Database
 from ..logging import setup_logging
 from ..models import Track
+from ..pause import PauseGate
 from ..publish import PublishService
 from ..queue import JobQueue
 from ..scheduler import Scheduler
@@ -327,14 +328,26 @@ def build_runtime(
         settings.inbox_dir,
     )
     queue = JobQueue(db)
+    pause_gate = PauseGate(db)
     publish = PublishService(
-        db, acquirer, render_card, sender, settings, http, queue
+        db,
+        acquirer,
+        render_card,
+        sender,
+        settings,
+        http,
+        queue,
+        pause_gate=pause_gate,
     )
     health = HealthState()
-    scheduler = Scheduler(db, queue, publish, poller, settings, health)
+    scheduler = Scheduler(
+        db, queue, publish, poller, settings, health, pause_gate=pause_gate
+    )
     downloader = TelegramFileDownloader(bot, settings)
     manual = ManualIngest(db, settings, client, downloader, queue, sender)
-    control = CollectionService(db, settings, client, poller)
+    control = CollectionService(
+        db, settings, client, poller, pause_gate=pause_gate
+    )
     emoji = EmojiResolver(bot)
     renderer = PanelRenderer(emoji, settings)
     dispatcher = create_dispatcher(settings, manual)

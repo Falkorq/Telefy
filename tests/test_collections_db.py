@@ -12,11 +12,37 @@ from spotify_bot.models import Collection, Track, TrackSource
 
 @pytest.mark.asyncio
 async def test_migration_two_creates_collections_table(db: Database) -> None:
-    assert await db.scalar("select max(version) from schema_version") == 2
+    assert await db.scalar("select max(version) from schema_version") == 3
     indexes = {
         row["name"] for row in await db.fetch_all("pragma index_list(collections)")
     }
     assert "idx_collections_enabled" in indexes
+
+
+@pytest.mark.asyncio
+async def test_bootstrap_deactivates_sources_missing_from_collections(
+    db: Database,
+) -> None:
+    await db.upsert_track(Track(spotify_id="old", title="Old", artist="A"))
+    await db.upsert_source(
+        TrackSource(
+            spotify_id="old",
+            collection_type="playlist",
+            collection_id="removed-pl",
+            collection_name="Removed",
+            position=1,
+        )
+    )
+    await db.enqueue_job(channel_id=200, spotify_id="old", kind="backfill")
+
+    await db.bootstrap_collections([])
+
+    assert await db.scalar(
+        "SELECT active FROM track_sources WHERE spotify_id='old'"
+    ) == 0
+    assert await db.scalar(
+        "SELECT status FROM jobs WHERE spotify_id='old'"
+    ) == "cancelled"
 
 
 @pytest.mark.asyncio

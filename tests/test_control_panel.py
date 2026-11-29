@@ -89,6 +89,7 @@ def test_dashboard_has_status_table_and_main_buttons(settings: Settings) -> None
     assert "Пауза" in html
     assert "<tg-emoji" in html
     assert "Road &lt;Trip&gt; &amp; More" in html
+    assert html.count("Road &lt;Trip&gt; &amp; More") >= 2
     assert "backfill" in html
     assert "disabled" in html
     assert "steady" not in html
@@ -115,9 +116,24 @@ def test_main_button_labels_match_spec(settings: Settings) -> None:
     assert ">+ Плейлист</tg-button>" in html
     assert ">♥ Избранное</tg-button>" in html
     assert ">↻ Проверить</tg-button>" in html
-    assert ">Coverage</tg-button>" in html
-    assert ">Настройки</tg-button>" in html
-    assert ">Пауза</tg-button>" in html
+    assert ">📊 Coverage</tg-button>" in html
+    assert ">⚙ Настройки</tg-button>" in html
+    assert ">⏸ Пауза</tg-button>" in html
+
+
+def test_dashboard_shows_collection_error(settings: Settings) -> None:
+    broken = Collection(
+        id="pl-1",
+        kind="playlist",
+        name="Broken",
+        last_error="Spotify 403 <forbidden>",
+    )
+
+    html = make_renderer(settings).dashboard(dashboard((broken,)))
+
+    assert "Spotify 403 &lt;forbidden&gt;" in html
+    assert 'data="tf:pl:pl-1:toggle"' in html
+    assert 'data="tf:pl:pl-1:remove"' in html
 
 
 def test_premium_emoji_is_used_inside_buttons(settings: Settings) -> None:

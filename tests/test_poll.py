@@ -525,6 +525,7 @@ async def test_failed_playlist_records_error_and_keeps_other_sources(
     result = await poller.poll(200)
 
     assert result.added == 1
+    assert [failure.collection_id for failure in result.failures] == ["pl-1"]
     failed = await db.get_collection("pl-1")
     assert failed is not None
     assert failed.last_error is not None
@@ -535,6 +536,71 @@ async def test_failed_playlist_records_error_and_keeps_other_sources(
     assert liked is not None
     assert liked.last_error is None
     assert liked.backfill_pending is False
+
+
+@pytest.mark.asyncio
+async def test_partial_playlist_fetch_is_discarded_entirely(
+    db: Database, settings: Settings
+) -> None:
+    configured = settings.model_copy(update={"playlist_ids": "pl-1"})
+
+    class PartialClient(FakeSpotifyClient):
+        async def iter_playlist_tracks(
+            self, playlist_id: str
+        ) -> AsyncIterator[TrackSourceItem]:
+            yield playlist_item(
+                "sp-partial", playlist_id, 1, "2024-01-01T00:00:00+00:00"
+            )
+            raise RuntimeError("page 2 failed")
+
+    client = PartialClient([])
+    poller = SpotifyPoller(db, client, configured)
+
+    result = await poller.poll(200)
+
+    assert result.added == 0
+    assert [failure.collection_id for failure in result.failures] == ["pl-1"]
+    assert await db.scalar(
+        "select count(*) from tracks where spotify_id='sp-partial'"
+    ) == 0
+    stored = await db.get_collection("pl-1")
+    assert stored is not None
+    assert stored.backfill_pending is True
+    assert stored.last_error is not None
+    assert "page 2 failed" in stored.last_error
+
+
+@pytest.mark.asyncio
+async def test_failed_refetch_keeps_previous_snapshot(
+    db: Database, settings: Settings
+) -> None:
+    configured = settings.model_copy(update={"playlist_ids": "pl-1"})
+    client = FakeSpotifyClient(
+        [playlist_item("sp-1", "pl-1", 1, "2024-01-01T00:00:00+00:00")]
+    )
+    poller = SpotifyPoller(db, client, configured)
+    await poller.poll(200)
+    await db.set_collection_enabled("liked", False, backfill_pending=False)
+    await db.deactivate_collection_sources("liked")
+
+    client.fail_playlists.add("pl-1")
+    client.items.append(
+        playlist_item("sp-2", "pl-1", 2, "2024-02-01T00:00:00+00:00")
+    )
+
+    with pytest.raises(RuntimeError, match="unavailable"):
+        await poller.poll(200)
+
+    assert await db.scalar(
+        "select active from track_sources where spotify_id='sp-1'"
+    ) == 1
+    assert await db.scalar(
+        "select count(*) from tracks where spotify_id='sp-2'"
+    ) == 0
+    stored = await db.get_collection("pl-1")
+    assert stored is not None
+    assert stored.last_error is not None
+    assert "unavailable" in stored.last_error
 
 
 @pytest.mark.asyncio
@@ -605,3 +671,102 @@ async def test_poll_lock_serializes_sync_and_scheduler(
 
     assert client.max_active == 1
     assert await db.scalar("select count(*) from jobs") == 1
+
+
+class BlockingPlaylistClient(FakeSpotifyClient):
+    """Client that pauses a playlist poll before returning any item."""
+
+    def __init__(self, items: list[TrackSourceItem]) -> None:
+        super().__init__(items)
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def get_playlist(self, playlist_id: str) -> PlaylistInfo:
+        self.started.set()
+        await self.release.wait()
+        return await super().get_playlist(playlist_id)
+
+
+@pytest.mark.asyncio
+async def test_control_change_during_fetch_discards_stale_snapshot(
+    db: Database, settings: Settings
+) -> None:
+    configured = settings.model_copy(update={"playlist_ids": "pl-1"})
+    client = BlockingPlaylistClient(
+        [playlist_item("sp-stale", "pl-1", 1, "2024-01-01T00:00:00+00:00")]
+    )
+    poller = SpotifyPoller(db, client, configured)
+
+    task = asyncio.create_task(poller.poll(200))
+    await client.started.wait()
+    await db.set_collection_enabled("pl-1", False, backfill_pending=False)
+    await db.deactivate_collection_sources("pl-1")
+    await db.cancel_inactive_jobs(200)
+    client.release.set()
+    result = await task
+
+    assert result.added == 0
+    assert await db.scalar(
+        "select count(*) from tracks where spotify_id='sp-stale'"
+    ) == 0
+    assert await db.scalar(
+        "select count(*) from jobs where spotify_id='sp-stale'"
+    ) == 0
+    stored = await db.get_collection("pl-1")
+    assert stored is not None and stored.enabled is False
+
+
+@pytest.mark.asyncio
+async def test_reenable_during_fetch_keeps_new_backfill_pending(
+    db: Database, settings: Settings
+) -> None:
+    client = BlockingClient([liked_item("sp-1", 1, "2024-01-01T00:00:00+00:00")])
+    poller = SpotifyPoller(db, client, settings)
+
+    task = asyncio.create_task(poller.poll(200))
+    await client.started.wait()
+    await db.set_collection_enabled("liked", False, backfill_pending=False)
+    await db.set_collection_enabled("liked", True, backfill_pending=True)
+    client.release.set()
+    result = await task
+
+    assert result.added == 0
+    liked = await db.get_collection("liked")
+    assert liked is not None and liked.backfill_pending is True
+    assert await db.scalar("select count(*) from jobs") == 0
+
+    await poller.poll(200)
+    row = await db.fetch_one("select kind from jobs where spotify_id='sp-1'")
+    assert row == {"kind": "backfill"}
+    liked = await db.get_collection("liked")
+    assert liked is not None and liked.backfill_pending is False
+
+
+@pytest.mark.asyncio
+async def test_new_backfill_promotes_pending_steady_job(
+    db: Database, fake_client: FakeSpotifyClient, settings: Settings
+) -> None:
+    poller = SpotifyPoller(db, fake_client, settings)
+    await db.bootstrap_collections(settings.playlist_id_list)
+    await db.set_collection_backfill("liked", False)
+    await db.set_state("initial_sync_completed:200", "1")
+
+    await poller.poll(200)
+    row = await db.fetch_one("select kind from jobs where spotify_id='sp-1'")
+    assert row == {"kind": "steady"}
+
+    await db.upsert_collection(
+        Collection(
+            id="pl-new",
+            kind="playlist",
+            name="New",
+            backfill_pending=True,
+        )
+    )
+    await fake_client.add_track(
+        playlist_item("sp-1", "pl-new", 1, "2024-01-01T00:00:00+00:00")
+    )
+    await poller.poll(200)
+
+    rows = await db.fetch_all("select kind from jobs where spotify_id='sp-1'")
+    assert rows == [{"kind": "backfill"}]

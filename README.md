@@ -41,7 +41,9 @@ from the `TgAndroidIcons` set (with an ordinary-emoji fallback).
 
 - **Paste a playlist link** (`open.spotify.com/playlist/...` or
   `spotify:playlist:...`): Telefy stores it, backfills its existing tracks, then
-  keeps tracking additions.
+  keeps tracking additions. Playlist reads support both the current
+  `/playlists/{id}/items` contract and the deprecated `/tracks` one; in Spotify
+  Development Mode the account must own or collaborate on the playlist.
 - **Liked Songs** toggle: enabling backfills current likes; new likes are
   tracked afterwards.
 - **Sync now**, **Coverage**, **Settings**, **Pause/Resume**.
@@ -190,8 +192,8 @@ transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
 
 ```text
 ruff check .        clean
-mypy .              clean (50 source files)
-pytest -q           519 passed, 4 skipped
+mypy .              clean (51 source files)
+pytest -q           537 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

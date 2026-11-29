@@ -15,6 +15,7 @@ from aiohttp.test_utils import TestClient, TestServer
 from spotify_bot.config import Settings
 from spotify_bot.db import Database
 from spotify_bot.models import Job, ManualIngest, Post, Track, TrackSource, utcnow_iso
+from spotify_bot.pause import PauseGate
 from spotify_bot.queue import JobQueue
 from spotify_bot.scheduler import Scheduler
 from spotify_bot.telegram.health import HealthState, create_health_app
@@ -258,6 +259,45 @@ async def test_pause_blocks_publish_tick(
     await db.set_state("control:paused", "1")
     await scheduler.publish_tick()
     assert publish.calls == 0
+
+
+@pytest.mark.asyncio
+async def test_pause_mid_batch_stops_before_next_claim(
+    db: Database,
+    settings: Settings,
+    fake_sender: Any,
+    poller: FakePoller,
+    health: HealthState,
+    clock: Any,
+) -> None:
+    gate = PauseGate(db)
+
+    class PausingPublish(FakePublish):
+        async def publish_job(self, job: Job) -> Post:
+            post = await super().publish_job(job)
+            await gate.set_paused(True)
+            return post
+
+    publish = PausingPublish(fake_sender)
+    scheduler = Scheduler(
+        db,
+        JobQueue(db),
+        publish,
+        poller,
+        settings,
+        health,
+        clock=clock,
+        pause_gate=gate,
+    )
+    await add_job(db, "backfill", order_key=1)
+    await add_job(db, "backfill", order_key=2)
+
+    await scheduler.publish_tick()
+
+    assert publish.calls == 1
+    assert await db.scalar(
+        "SELECT count(*) FROM jobs WHERE status='pending'"
+    ) == 1
 
 
 @pytest.mark.asyncio

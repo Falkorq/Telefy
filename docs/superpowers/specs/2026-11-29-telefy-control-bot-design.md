@@ -67,7 +67,24 @@ Same bot, DM only, owner ID check. `/start` or `/panel` opens a rich dashboard:
 
 Rich messages: HTML with `<h1>`, `<table>`, `<tg-button-row>`, `<tg-button>`,
 `<tg-emoji>`. If `sendRichMessage` is rejected by an older Bot API/local server,
-fallback to plain text + inline keyboard buttons.
+fallback to plain text + inline keyboard buttons. A rejection is first retried
+as rich HTML without `<tg-emoji>` so the buttons survive.
+
+## Poll and pause hardening
+
+- A poll fetches each collection into memory, then commits one snapshot per
+  collection only if its `revision` is unchanged. Disabling, removing, or
+  re-enabling a source during a slow fetch therefore wins, and a failed page
+  keeps the previous snapshot. Partial source failures are returned per
+  collection and shown in the panel.
+- Pause is checked before each claim and serialized with the first Telegram send
+  by `PauseGate`; a paused job returns to `pending` without an error or a cadence
+  shift.
+- A pending `steady` job is promoted to `backfill` when its track joins a new
+  backfill source. Claims require an active source.
+- Playlist reads support Spotify's February 2026 Development Mode
+  (`/playlists/{id}/items`, `items`/`item`) with a `/tracks` fallback; adding a
+  playlist checks that its contents are readable.
 
 ## Premium emoji
 

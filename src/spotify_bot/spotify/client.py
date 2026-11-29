@@ -19,7 +19,7 @@ from .auth import SpotifyAuthError
 API_BASE = "https://api.spotify.com/v1"
 MAX_RETRIES = 5
 LIKED_PAGE_SIZE = 50
-PLAYLIST_PAGE_SIZE = 100
+PLAYLIST_PAGE_SIZE = 50
 DURATION_TOLERANCE_MS = 3000
 MIN_FUZZY_SCORE = 90
 MAX_RETRY_AFTER_SECONDS = 60.0
@@ -55,6 +55,7 @@ class PlaylistInfo:
     image_url: str | None = None
     track_count: int | None = None
     url: str | None = None
+    contents_available: bool = True
 
 
 def parse_playlist_id(text: str) -> str | None:
@@ -227,8 +228,11 @@ class SpotifyClient:
         if isinstance(images, list) and images and isinstance(images[0], dict):
             image_url = _as_str(images[0].get("url"))
 
-        tracks = payload.get("tracks")
+        tracks = payload.get("items")
+        if not isinstance(tracks, dict):
+            tracks = payload.get("tracks")
         track_count = _as_int(tracks.get("total")) if isinstance(tracks, dict) else None
+        contents_available = isinstance(tracks, dict)
 
         external_urls = payload.get("external_urls")
         url = (
@@ -244,6 +248,7 @@ class SpotifyClient:
             image_url=image_url,
             track_count=track_count,
             url=url,
+            contents_available=contents_available,
         )
 
     async def search_track(
@@ -316,16 +321,15 @@ class SpotifyClient:
         playlist = await self.get_playlist(playlist_id)
         offset = 0
         while True:
-            payload = await self._get_json(
-                f"/playlists/{playlist_id}/tracks",
-                params={"limit": PLAYLIST_PAGE_SIZE, "offset": offset},
-            )
+            payload = await self._playlist_items_page(playlist_id, offset)
             raw_items = payload.get("items")
             items: list[Any] = raw_items if isinstance(raw_items, list) else []
             for index, item in enumerate(items):
-                if not isinstance(item, dict):
+                if not isinstance(item, dict) or item.get("is_local"):
                     continue
-                track_payload = _usable_track(item.get("track"))
+                # Development Mode renamed ``track`` to ``item``; Extended
+                # Quota responses still use the old field.
+                track_payload = _usable_track(item.get("item") or item.get("track"))
                 if track_payload is None:
                     continue
                 track = _track_from_json(track_payload)
@@ -343,6 +347,25 @@ class SpotifyClient:
             if not items or not payload.get("next"):
                 break
             offset += len(items)
+
+    async def _playlist_items_page(
+        self, playlist_id: str, offset: int
+    ) -> dict[str, Any]:
+        """Read playlist items, tolerating both post- and pre-2026 contracts."""
+        params = {"limit": PLAYLIST_PAGE_SIZE, "offset": offset}
+        try:
+            return await self._get_json(
+                f"/playlists/{playlist_id}/items", params=params
+            )
+        except httpx.HTTPStatusError as exc:
+            # Extended Quota apps keep the deprecated /tracks endpoint. A
+            # Development Mode app gets 403 from both when the user is not the
+            # owner/collaborator; surface that second, clearer failure.
+            if exc.response.status_code not in (403, 404):
+                raise
+            return await self._get_json(
+                f"/playlists/{playlist_id}/tracks", params=params
+            )
 
     async def _search(self, query: str) -> list[dict[str, Any]]:
         payload = await self._get_json(

@@ -8,7 +8,7 @@ import re
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.types import (
     CallbackQuery,
@@ -20,7 +20,7 @@ from aiogram.types import (
 
 from ..config import Settings
 from ..control.contracts import ControlService, DashboardData, SyncSummary
-from .control_panel import PanelRenderer
+from .control_panel import PanelAction, PanelRenderer, dashboard_action_rows
 from .emoji import EmojiResolver
 
 logger = logging.getLogger(__name__)
@@ -36,6 +36,10 @@ _PLAYLIST_URL_RE = re.compile(
 _PLAYLIST_URI_RE = re.compile(r"spotify:playlist:([A-Za-z0-9_-]+)", re.IGNORECASE)
 
 _TABLE_CELL_END_RE = re.compile(r"</t[dh]\s*>", re.IGNORECASE)
+_PREMIUM_EMOJI_RE = re.compile(
+    r"<tg-emoji\b[^>]*>(.*?)</tg-emoji\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
 _BLOCK_END_RE = re.compile(
     r"</(?:p|h[1-6]|tr|li|blockquote|footer|table|ul|ol)\s*>"
     r"|<br\s*/?>|<hr\s*/?>",
@@ -65,6 +69,7 @@ def rich_to_plain(text: str) -> str:
         flags=re.IGNORECASE | re.DOTALL,
     )
     plain = re.sub(r"</?tg-button-row\b[^>]*>", "", plain, flags=re.IGNORECASE)
+    plain = _PREMIUM_EMOJI_RE.sub(r"\1", plain)
     plain = _TABLE_CELL_END_RE.sub(" | ", plain)
     plain = _BLOCK_END_RE.sub("\n", plain)
     plain = re.sub(r"<li\b[^>]*>", "• ", plain, flags=re.IGNORECASE)
@@ -78,26 +83,40 @@ def rich_to_plain(text: str) -> str:
     return plain
 
 
-def main_keyboard(paused: bool) -> InlineKeyboardMarkup:
-    """Inline keyboard mirroring the dashboard's main actions."""
-    if paused:
-        pause_text, pause_data = "▶ Продолжить", "tf:resume"
-    else:
-        pause_text, pause_data = "⏸ Пауза", "tf:pause"
+def strip_premium_emoji(text: str) -> str:
+    """Keep the glyphs but drop ``<tg-emoji>`` tags for an older Bot API."""
+    return _PREMIUM_EMOJI_RE.sub(r"\1", text)
+
+
+def _keyboard_label(action: PanelAction) -> str:
+    glyph = action.fallback_glyph or action.glyph
+    label = f"{glyph} {action.label}" if glyph else action.label
+    encoded = label.encode("utf-8")
+    if len(encoded) <= 60:
+        return label
+    kept: list[str] = []
+    used = 0
+    for char in label:
+        size = len(char.encode("utf-8"))
+        if used + size > 57:
+            break
+        kept.append(char)
+        used += size
+    return "".join(kept).rstrip() + "…"
+
+
+def main_keyboard(data: DashboardData) -> InlineKeyboardMarkup:
+    """Inline keyboard mirroring every dashboard action, including playlists."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="+ Плейлист", callback_data="tf:add"),
-                InlineKeyboardButton(text="♥ Избранное", callback_data="tf:likes"),
-            ],
-            [
-                InlineKeyboardButton(text="↻ Проверить", callback_data="tf:sync"),
-                InlineKeyboardButton(text="Coverage", callback_data="tf:coverage"),
-            ],
-            [
-                InlineKeyboardButton(text="Настройки", callback_data="tf:settings"),
-                InlineKeyboardButton(text=pause_text, callback_data=pause_data),
-            ],
+                InlineKeyboardButton(
+                    text=_keyboard_label(action),
+                    callback_data=action.callback_data,
+                )
+                for action in row
+            ]
+            for row in dashboard_action_rows(data)
         ]
     )
 
@@ -131,6 +150,11 @@ def _sync_notice(summary: SyncSummary) -> str:
         parts.append(f"в очередь {summary.enqueued}")
     if summary.cancelled:
         parts.append(f"отменено {summary.cancelled}")
+    if summary.errors:
+        error_text = "; ".join(summary.errors)
+        if len(error_text) > 350:
+            error_text = error_text[:349].rstrip() + "…"
+        parts.append(f"не удалось: {error_text}")
     if not parts:
         return "Проверка завершена: изменений нет."
     return "Проверка: " + ", ".join(parts) + "."
@@ -219,11 +243,6 @@ class ControlHandlers:
 
         try:
             collection = await self.control.add_playlist(link, self.channel_id)
-            summary = await self.control.sync(self.channel_id)
-            notice = (
-                f"Плейлист «{collection.name}» добавлен. {_sync_notice(summary)}"
-            )
-            await self._show_dashboard(bot, chat_id, notice=notice)
         except Exception as exc:
             logger.exception("cannot add playlist from %s", link)
             await self._show_error(
@@ -231,6 +250,22 @@ class ControlHandlers:
                 chat_id,
                 f"Не удалось добавить плейлист: {_error_text(exc)}",
             )
+            return
+
+        try:
+            summary = await self.control.sync(self.channel_id)
+        except Exception as exc:
+            logger.exception("playlist %s added, but sync failed", collection.id)
+            notice = (
+                f"Плейлист «{collection.name}» сохранён, но первая "
+                f"синхронизация не удалась: {_error_text(exc)}. "
+                "Backfill повторится при следующей проверке."
+            )
+        else:
+            notice = (
+                f"Плейлист «{collection.name}» добавлен. {_sync_notice(summary)}"
+            )
+        await self._show_dashboard(bot, chat_id, notice=notice)
 
     async def on_callback(self, query: CallbackQuery, bot: Bot) -> None:
         if not self._is_owner_callback(query) or query.message is None:
@@ -379,7 +414,7 @@ class ControlHandlers:
             bot,
             chat_id,
             html,
-            main_keyboard(data.paused),
+            main_keyboard(data),
             previous=previous,
         )
 
@@ -456,7 +491,20 @@ class ControlHandlers:
                 rich_message=InputRichMessage(html=html),
             )
         except TelegramAPIError as exc:
-            logger.info("rich message rejected (%s); using text fallback", exc)
+            logger.info("rich message rejected (%s); retrying without emoji", exc)
+            plain_html = strip_premium_emoji(html)
+            if isinstance(exc, TelegramBadRequest) and plain_html != html:
+                try:
+                    sent = await bot.send_rich_message(
+                        chat_id=chat_id,
+                        rich_message=InputRichMessage(html=plain_html),
+                    )
+                    return sent.message_id
+                except TelegramAPIError as retry_exc:
+                    logger.info(
+                        "rich message rejected without emoji (%s); using text",
+                        retry_exc,
+                    )
             sent = await bot.send_message(
                 chat_id=chat_id,
                 text=rich_to_plain(html),

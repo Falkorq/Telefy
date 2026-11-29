@@ -290,7 +290,7 @@ async def test_playlist_pagination_uses_playlist_name(http, respx_mock):
                             "track": track_payload("a"),
                         }
                     ],
-                    "next": f"{API}/playlists/p1/tracks?limit=100&offset=1",
+                    "next": f"{API}/playlists/p1/items?limit=50&offset=1",
                 },
             )
         return httpx.Response(
@@ -306,7 +306,7 @@ async def test_playlist_pagination_uses_playlist_name(http, respx_mock):
             },
         )
 
-    tracks_route = respx_mock.get(f"{API}/playlists/p1/tracks").mock(side_effect=handler)
+    tracks_route = respx_mock.get(f"{API}/playlists/p1/items").mock(side_effect=handler)
     client = SpotifyClient(http, fake_token)
 
     items = [item async for item in client.iter_playlist_tracks("p1")]
@@ -317,7 +317,7 @@ async def test_playlist_pagination_uses_playlist_name(http, respx_mock):
     assert {item.source.collection_id for item in items} == {"p1"}
     assert {item.source.collection_name for item in items} == {"Road Trip"}
     assert [int(call.request.url.params["offset"]) for call in tracks_route.calls] == [0, 1]
-    assert all(call.request.url.params["limit"] == "100" for call in tracks_route.calls)
+    assert all(call.request.url.params["limit"] == "50" for call in tracks_route.calls)
     assert len(playlist_route.calls) == 1
 
 
@@ -326,7 +326,7 @@ async def test_playlist_skips_local_unavailable_and_episode_items(http, respx_mo
     respx_mock.get(f"{API}/playlists/p1").mock(
         return_value=httpx.Response(200, json={"id": "p1", "name": "Road Trip"})
     )
-    respx_mock.get(f"{API}/playlists/p1/tracks").mock(
+    respx_mock.get(f"{API}/playlists/p1/items").mock(
         return_value=httpx.Response(
             200,
             json={
@@ -369,15 +369,76 @@ async def test_playlist_skips_local_unavailable_and_episode_items(http, respx_mo
 
 
 @pytest.mark.asyncio
-async def test_get_playlist_maps_name(http, respx_mock):
+async def test_playlist_uses_dev_mode_items_and_item_field(http, respx_mock):
+    respx_mock.get(f"{API}/playlists/p1").mock(
+        return_value=httpx.Response(
+            200,
+            json={"id": "p1", "name": "Road Trip", "items": {"total": 1}},
+        )
+    )
+    respx_mock.get(f"{API}/playlists/p1/items").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "added_at": "2024-03-01T00:00:00Z",
+                        "item": track_payload("a"),
+                    }
+                ],
+                "next": None,
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    items = [item async for item in client.iter_playlist_tracks("p1")]
+
+    assert [item.track.spotify_id for item in items] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_playlist_falls_back_to_deprecated_tracks_endpoint(http, respx_mock):
     respx_mock.get(f"{API}/playlists/p1").mock(
         return_value=httpx.Response(200, json={"id": "p1", "name": "Road Trip"})
+    )
+    respx_mock.get(f"{API}/playlists/p1/items").mock(
+        return_value=httpx.Response(404)
+    )
+    respx_mock.get(f"{API}/playlists/p1/tracks").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "added_at": "2024-03-01T00:00:00Z",
+                        "track": track_payload("a"),
+                    }
+                ],
+                "next": None,
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    items = [item async for item in client.iter_playlist_tracks("p1")]
+
+    assert [item.track.spotify_id for item in items] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_get_playlist_maps_name(http, respx_mock):
+    respx_mock.get(f"{API}/playlists/p1").mock(
+        return_value=httpx.Response(
+            200,
+            json={"id": "p1", "name": "Road Trip", "items": {"total": 0}},
+        )
     )
     client = SpotifyClient(http, fake_token)
 
     info = await client.get_playlist("p1")
 
-    assert info == PlaylistInfo(id="p1", name="Road Trip")
+    assert info == PlaylistInfo(id="p1", name="Road Trip", track_count=0)
 
 
 @pytest.mark.asyncio

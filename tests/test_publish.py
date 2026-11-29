@@ -27,6 +27,7 @@ from spotify_bot.models import (
     TrackSource,
     utcnow_iso,
 )
+from spotify_bot.pause import PublishPaused
 from spotify_bot.publish import PublishError, PublishService, track_from_file
 from spotify_bot.queue import JobQueue
 from spotify_bot.scheduler import Scheduler
@@ -132,6 +133,19 @@ async def _scheduled_job(
     order_key: int = 0,
 ) -> Job:
     await db.upsert_track(track)
+    if not await db.scalar(
+        "SELECT 1 FROM track_sources WHERE spotify_id=? AND active=1",
+        (track.spotify_id,),
+    ):
+        await db.upsert_source(
+            TrackSource(
+                spotify_id=track.spotify_id,
+                collection_type="liked",
+                collection_id="liked",
+                collection_name="Избранное",
+                position=1,
+            )
+        )
     queue = JobQueue(db)
     await queue.enqueue_scheduled(CHANNEL_ID, track, kind, order_key)  # type: ignore[arg-type]
     job = await queue.claim(CHANNEL_ID)
@@ -414,6 +428,25 @@ async def test_publish_audio_failure_keeps_raw_and_marks_job_and_ingest_failed(
     assert await db.get_state(f"orphan_photo:{job.id}") is None
     assert fake_services.sender.dm_text
     assert "ошибка" in fake_services.sender.dm_text.lower()
+
+
+@pytest.mark.asyncio
+async def test_paused_job_is_released_without_failure(
+    db: Database,
+    track: Track,
+    fake_services: Any,
+) -> None:
+    await db.set_state("control:paused", "1")
+    job = await _scheduled_job(db, track, kind="steady")
+
+    with pytest.raises(PublishPaused):
+        await fake_services.service.publish_job(job)
+
+    row = await db.fetch_one(
+        "SELECT status, attempts, last_error FROM jobs WHERE id=?", (job.id,)
+    )
+    assert row == {"status": "pending", "attempts": 0, "last_error": None}
+    assert fake_services.renderer.calls == []
 
 
 @pytest.mark.asyncio

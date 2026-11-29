@@ -6,6 +6,7 @@ from ..config import Settings
 from ..coverage import compute_coverage
 from ..db import Database
 from ..models import Collection
+from ..pause import PAUSED_STATE_KEY, PauseGate
 from ..spotify.client import SpotifyClient, parse_playlist_id
 from ..spotify.poll import PollResult, SpotifyPoller
 from .contracts import (
@@ -15,8 +16,6 @@ from .contracts import (
     PlaylistError,
     SyncSummary,
 )
-
-PAUSED_STATE_KEY = "control:paused"
 
 
 class CollectionService:
@@ -28,11 +27,13 @@ class CollectionService:
         settings: Settings,
         client: SpotifyClient,
         poller: SpotifyPoller | None = None,
+        pause_gate: PauseGate | None = None,
     ) -> None:
         self.db = db
         self.settings = settings
         self.client = client
         self.poller = poller or SpotifyPoller(db, client, settings)
+        self.pause_gate = pause_gate or PauseGate(db)
 
     async def bootstrap(self) -> None:
         """Seed liked and configured playlists once per database."""
@@ -60,6 +61,12 @@ class CollectionService:
             info = await self.client.get_playlist(playlist_id)
         except Exception as exc:  # every client failure is owner-facing
             raise PlaylistError("Плейлист недоступен или удалён в Spotify.") from exc
+        if not info.contents_available:
+            raise PlaylistError(
+                "Spotify не отдаёт треки этого плейлиста. В Development Mode "
+                "доступны только плейлисты, которыми владеет аккаунт, или "
+                "плейлисты, где он collaborator."
+            )
 
         collection = Collection(
             id=playlist_id,
@@ -86,14 +93,15 @@ class CollectionService:
         if current is None:
             raise ControlError("Коллекция не найдена.")
 
-        updated = await self.db.set_collection_enabled(
-            collection_id, enabled, backfill_pending=enabled
-        )
-        if updated is None:  # pragma: no cover - the row was just checked
-            raise ControlError("Коллекция не найдена.")
-        if not enabled:
-            await self.db.deactivate_collection_sources(collection_id)
-            await self.db.cancel_inactive_jobs(self.settings.active_channel_id)
+        async with self.db.transaction():
+            updated = await self.db.set_collection_enabled(
+                collection_id, enabled, backfill_pending=enabled
+            )
+            if updated is None:  # pragma: no cover - the row was just checked
+                raise ControlError("Коллекция не найдена.")
+            if not enabled:
+                await self.db.deactivate_collection_sources(collection_id)
+                await self.db.cancel_inactive_jobs(self.settings.active_channel_id)
         return updated
 
     async def remove_collection(self, collection_id: str) -> None:
@@ -104,11 +112,12 @@ class CollectionService:
         if current is None:
             raise ControlError("Коллекция не найдена.")
 
-        await self.db.set_collection_enabled(
-            collection_id, False, backfill_pending=False
-        )
-        await self.db.deactivate_collection_sources(collection_id)
-        await self.db.cancel_inactive_jobs(self.settings.active_channel_id)
+        async with self.db.transaction():
+            await self.db.set_collection_enabled(
+                collection_id, False, backfill_pending=False
+            )
+            await self.db.deactivate_collection_sources(collection_id)
+            await self.db.cancel_inactive_jobs(self.settings.active_channel_id)
 
     async def toggle_liked(self, enabled: bool) -> Collection:
         return await self.toggle_collection("liked", enabled)
@@ -120,6 +129,9 @@ class CollectionService:
             updated=result.updated,
             enqueued=result.enqueued,
             cancelled=result.cancelled,
+            errors=tuple(
+                f"{failure.name}: {failure.error}" for failure in result.failures
+            ),
         )
 
     async def coverage(self, channel_id: int) -> CoverageSummary:
@@ -139,4 +151,4 @@ class CollectionService:
         )
 
     async def set_paused(self, paused: bool) -> None:
-        await self.db.set_state(PAUSED_STATE_KEY, "1" if paused else "0")
+        await self.pause_gate.set_paused(paused)

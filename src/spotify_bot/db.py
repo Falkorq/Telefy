@@ -172,7 +172,11 @@ CREATE TABLE IF NOT EXISTS collections (
 CREATE INDEX IF NOT EXISTS idx_collections_enabled ON collections(enabled);
 """
 
-MIGRATIONS: tuple[str, ...] = (MIGRATION_1, MIGRATION_2)
+MIGRATION_3 = """
+ALTER TABLE collections ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+"""
+
+MIGRATIONS: tuple[str, ...] = (MIGRATION_1, MIGRATION_2, MIGRATION_3)
 
 COLLECTIONS_BOOTSTRAP_KEY = "collections_bootstrapped"
 LIKED_COLLECTION_ID = "liked"
@@ -444,8 +448,8 @@ class Database:
             """
             INSERT INTO collections (
               id, kind, name, owner_name, image_url, track_count, enabled,
-              backfill_pending, added_at, last_polled_at, last_error
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              backfill_pending, added_at, last_polled_at, last_error, revision
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
             ON CONFLICT(id) DO UPDATE SET
               kind=excluded.kind,
               name=CASE WHEN excluded.name <> '' THEN excluded.name
@@ -458,7 +462,8 @@ class Database:
               last_polled_at=COALESCE(
                 excluded.last_polled_at, collections.last_polled_at
               ),
-              last_error=excluded.last_error
+              last_error=excluded.last_error,
+              revision=collections.revision + 1
             """,
             (
                 collection.id,
@@ -490,7 +495,8 @@ class Database:
               enabled=?,
               backfill_pending=CASE WHEN ? IS NULL THEN backfill_pending
                                     ELSE ? END,
-              last_error=CASE WHEN ?=1 THEN NULL ELSE last_error END
+              last_error=CASE WHEN ?=1 THEN NULL ELSE last_error END,
+              revision=revision + 1
             WHERE id=?
             """,
             (int(enabled), pending, pending, int(enabled), collection_id),
@@ -501,7 +507,8 @@ class Database:
         self, collection_id: str, pending: bool
     ) -> None:
         await self.execute(
-            "UPDATE collections SET backfill_pending=? WHERE id=?",
+            "UPDATE collections SET backfill_pending=?, revision=revision+1 "
+            "WHERE id=?",
             (int(pending), collection_id),
         )
 
@@ -524,7 +531,8 @@ class Database:
               track_count=COALESCE(?, track_count),
               backfill_pending=0,
               last_polled_at=?,
-              last_error=NULL
+              last_error=NULL,
+              revision=revision + 1
             WHERE id=?
             """,
             (
@@ -590,6 +598,11 @@ class Database:
                 (COLLECTIONS_BOOTSTRAP_KEY,),
             )
             if marker == "1":
+                # Sources whose collection row disappeared (for example a
+                # playlist removed from PLAYLIST_IDS before the first control
+                # bootstrap) must never stay publishable unseen.
+                await self._deactivate_orphan_sources()
+                await self.cancel_inactive_jobs_all_channels()
                 return False
 
             now = utcnow_iso()
@@ -614,8 +627,20 @@ class Database:
                     """,
                     (playlist_id, PLAYLIST_PLACEHOLDER_NAME, now),
                 )
+            await self._deactivate_orphan_sources()
+            await self.cancel_inactive_jobs_all_channels()
             await self.set_state(COLLECTIONS_BOOTSTRAP_KEY, "1")
         return True
+
+    async def _deactivate_orphan_sources(self) -> None:
+        await self.execute(
+            """
+            UPDATE track_sources SET active=0
+            WHERE active=1
+              AND collection_type IN ('liked', 'playlist')
+              AND collection_id NOT IN (SELECT id FROM collections)
+            """
+        )
 
     async def upsert_track(self, track: Track) -> None:
         await self.execute(
@@ -795,15 +820,35 @@ class Database:
               available_at, created_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(channel_id, spotify_id) DO UPDATE SET
-              kind=excluded.kind,
-              priority=MAX(jobs.priority, excluded.priority),
+              kind=CASE
+                WHEN jobs.status='cancelled' THEN excluded.kind
+                WHEN jobs.status='pending' AND jobs.kind='steady'
+                     AND excluded.kind='backfill' THEN 'backfill'
+                ELSE jobs.kind END,
+              priority=CASE
+                WHEN jobs.status='cancelled'
+                THEN MAX(jobs.priority, excluded.priority)
+                ELSE jobs.priority END,
               status='pending',
-              attempts=0,
-              last_error=NULL,
-              order_key=excluded.order_key,
-              available_at=excluded.available_at,
+              attempts=CASE
+                WHEN jobs.status='cancelled' THEN 0
+                ELSE jobs.attempts END,
+              last_error=CASE
+                WHEN jobs.status='cancelled' THEN NULL
+                ELSE jobs.last_error END,
+              order_key=CASE
+                WHEN jobs.status='cancelled'
+                  OR (jobs.status='pending' AND jobs.kind='steady'
+                      AND excluded.kind='backfill')
+                THEN excluded.order_key
+                ELSE jobs.order_key END,
+              available_at=CASE
+                WHEN jobs.status='cancelled' THEN excluded.available_at
+                ELSE jobs.available_at END,
               updated_at=excluded.updated_at
             WHERE jobs.status='cancelled'
+               OR (jobs.status='pending' AND jobs.kind='steady'
+                   AND excluded.kind='backfill')
             RETURNING id
         """
         params = (
@@ -950,6 +995,14 @@ class Database:
                 AND status='pending'
                 AND (available_at IS NULL OR available_at <= ?)
                 {kind_clause}
+                AND (
+                  kind='manual'
+                  OR spotify_id IS NULL
+                  OR EXISTS (
+                    SELECT 1 FROM track_sources AS s
+                    WHERE s.spotify_id = jobs.spotify_id AND s.active = 1
+                  )
+                )
               ORDER BY priority DESC, order_key ASC, created_at ASC, id ASC
               LIMIT 1
             ) AND status='pending'
@@ -979,6 +1032,32 @@ class Database:
         ) as cursor:
             changed = cursor.rowcount
         return int(changed) if changed and changed > 0 else 0
+
+    async def cancel_inactive_jobs_all_channels(self) -> int:
+        """Cancel orphaned scheduled jobs after a bootstrap source cleanup."""
+        async with self.transaction(), self.connection.execute(
+            """
+                UPDATE jobs SET status='cancelled', updated_at=?
+                WHERE status='pending'
+                  AND kind IN ('backfill', 'steady')
+                  AND spotify_id IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM track_sources AS s
+                    WHERE s.spotify_id = jobs.spotify_id AND s.active = 1
+                  )
+                """,
+            (utcnow_iso(),),
+        ) as cursor:
+            changed = cursor.rowcount
+        return int(changed) if changed and changed > 0 else 0
+
+    async def release_job(self, job_id: int) -> None:
+        """Return a claimed job to ``pending`` without recording an error."""
+        await self.execute(
+            "UPDATE jobs SET status='pending', updated_at=? "
+            "WHERE id=? AND status='processing'",
+            (utcnow_iso(), job_id),
+        )
 
     async def complete_job(self, job_id: int, post: Post) -> None:
         """Insert the post and mark the job done in one transaction."""
@@ -1187,6 +1266,7 @@ class Database:
             added_at=row["added_at"],
             last_polled_at=row["last_polled_at"],
             last_error=row["last_error"],
+            revision=int(row["revision"]),
         )
 
     @staticmethod

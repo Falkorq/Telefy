@@ -22,6 +22,7 @@ class SyncSummary:
     updated: int = 0
     enqueued: int = 0
     cancelled: int = 0
+    errors: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
