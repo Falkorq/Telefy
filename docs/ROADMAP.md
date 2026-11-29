@@ -1,0 +1,79 @@
+# ROADMAP
+
+Состояние берётся из `git log` и этого файла. Дизайн-документ: `docs/superpowers/specs/2026-11-29-spotify-bot-design.md`.
+
+## Сейчас
+
+- 2026-11-29: репозиторий создан, ветка `spotify-bot-v3`, дизайн написан. Кода ещё нет. Ждём утверждения дизайна и `ref.png`/секреты.
+
+## Фазы
+
+### 0. Дизайн
+
+- [x] Восстановить старый бриф, зафиксировать гибрид (pull + manual).
+- [x] Выбрать цепочку аудио-провайдеров.
+- [x] Написать дизайн-документ.
+- [ ] Builder check.
+- [ ] Утверждение владельца.
+- [ ] План реализации.
+
+### 1. Скелет
+
+- [ ] `pyproject.toml`, зависимости, ruff/mypy/pytest.
+- [ ] Config, logging, SQLite, миграции.
+- [ ] CLI-каркас, `.env.example`, `.gitignore`, `.dockerignore`.
+- [ ] `bot doctor` (env/DB/fonts/ffmpeg/yt-dlp/Deno).
+
+### 2. Spotify
+
+- [ ] OAuth PKCE + `bot auth`, refresh-token в SQLite.
+- [ ] Poll liked/playlists, пагинация, 429, active sources.
+- [ ] Нормализация и каскад матчинга.
+- [ ] `bot coverage` + `missing.csv`.
+
+### 3. Аудио
+
+- [ ] Local scan `INBOX/`, `files`.
+- [ ] streamrip provider (optional).
+- [ ] yt-dlp provider + Deno/cookies.
+- [ ] Проверка кандидата, транскод M4A AAC 320, лимиты.
+- [ ] `KEEP_AUDIO`, cleanup, disk guard.
+
+### 4. Карточка
+
+- [ ] Палитра, шрифты, иконки, лицензии.
+- [ ] Раскладка 1080×1350, обложка, чипы, панель, декор.
+- [ ] Автоподбор кегля, эллипсис, плейсхолдер.
+- [ ] `bot render --dry-run` → 3 PNG.
+
+### 5. Telegram
+
+- [ ] Sender: photo + audio + thumbnail + caption + Odesli.
+- [ ] Manual handler: file/link, priority, dedup.
+- [ ] Safe publish, delete raw, ЛС владельцу.
+- [ ] Test/prod guard, игнор своих постов.
+
+### 6. Планировщик и эксплуатация
+
+- [ ] Backfill/steady tick, claim, retry, crash recovery.
+- [ ] Backup 7, cleanup, `/healthz`.
+- [ ] Dockerfile, compose, volumes, healthcheck.
+- [ ] Логи без секретов.
+
+### 7. Гейты
+
+- [ ] `ruff check .`
+- [ ] `mypy .`
+- [ ] `pytest -q`
+- [ ] 3 PNG.
+- [ ] Test channel: mp3, flac, link, duplicate, restart, scheduled.
+- [ ] Coverage ≥85% или честный отчёт.
+- [ ] Прод после отмашки: один живой пост.
+
+## Инварианты
+
+- Не писать в прод до отмашки.
+- Сырое не удалять до успешной публикации.
+- Коммиты только явными путями.
+- Провал гейта — откат ветки и полный текст ошибки.
+- Секреты не в git/образ/логи.
