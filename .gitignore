@@ -1,6 +1,8 @@
 .env
 .task-temp/
 .venv/
+.worktrees/
+
 __pycache__/
 *.py[cod]
 .mypy_cache/
