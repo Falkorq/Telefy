@@ -158,7 +158,19 @@ async def test_streamrip_uses_first_platform_url(tmp_path, track, monkeypatch):
     result = await provider.acquire(track)
 
     assert result == tmp_path / "track.flac"
-    assert calls == [["rip", "--config", str(config), "url", urls[0]]]
+    assert calls == [
+        [
+            "rip",
+            "--config-path",
+            str(config),
+            "--no-db",
+            "--no-progress",
+            "-f",
+            str(tmp_path),
+            "url",
+            urls[0],
+        ]
+    ]
 
 
 async def test_streamrip_falls_back_to_next_url(tmp_path, track, monkeypatch):
