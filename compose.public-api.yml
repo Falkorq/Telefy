@@ -1,0 +1,12 @@
+# Public Bot API fallback: no local telegram-bot-api service.
+#
+#   docker compose -f docker-compose.yml -f compose.public-api.yml \
+#     up -d --no-deps bot
+#
+# Limits become 20 MB for downloads and 50 MB for uploads. Large FLAC drops
+# will not be accepted until the local Bot API is enabled again.
+services:
+  bot:
+    environment:
+      USE_LOCAL_BOT_API: "false"
+      LOCAL_BOT_API_URL: ""

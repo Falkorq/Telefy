@@ -1,0 +1,43 @@
+name: spotify-bot
+
+services:
+  bot:
+    build:
+      context: .
+    image: spotify-bot:latest
+    env_file:
+      - .env
+    environment:
+      INBOX_DIR: /data/inbox
+      STATE_DIR: /data/state
+      FONTS_DIR: /app/FONTS
+      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-2000}
+    volumes:
+      - ./INBOX:/data/inbox
+      - ./STATE:/data/state
+      # Local Bot API files are read by absolute path from this shared volume.
+      - ./STATE/telegram-bot-api:/var/lib/telegram-bot-api:ro
+      - ./FONTS:/app/FONTS:ro
+    depends_on:
+      telegram-bot-api:
+        condition: service_started
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+
+  telegram-bot-api:
+    # aiogram's local Bot API image. It runs as uid/gid 101 and reads
+    # TELEGRAM_API_ID/TELEGRAM_API_HASH/TELEGRAM_LOCAL from the environment.
+    image: aiogram/telegram-bot-api:latest
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
+    volumes:
+      - ./STATE/telegram-bot-api:/var/lib/telegram-bot-api
+    restart: unless-stopped

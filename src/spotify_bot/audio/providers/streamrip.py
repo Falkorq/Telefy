@@ -55,7 +55,17 @@ class StreamripProvider:
                 continue
             started_ns = time.time_ns()
             before = {path for path in self.tmp_dir.rglob("*") if path.is_file()}
-            args = ["rip", "--config", str(self.config_path), "url", url]
+            args = [
+                "rip",
+                "--config-path",
+                str(self.config_path),
+                "--no-db",
+                "--no-progress",
+                "-f",
+                str(self.tmp_dir),
+                "url",
+                url,
+            ]
             try:
                 code, _, stderr = await run_command(args, self.timeout_s)
             except OSError as exc:
