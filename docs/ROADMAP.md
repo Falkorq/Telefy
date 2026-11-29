@@ -4,7 +4,9 @@
 
 ## Сейчас
 
-- 2026-11-29: дизайн утверждён владельцем: карточка 1440×1080 (4:3), 8 чипов, ref в `docs/ref.png`, макет в `docs/preview/card-mockup.png`. План написан, ждёт review и выбора способа исполнения. Кода ещё нет. Прод-канал начинаем с чистого архива; старые посты очистить до запуска.
+- 2026-11-29: реализация v3 завершена. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 420 passed / 2 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `spotify-bot-v3`, последний merge `2a4c038` + Task 12 fix `aad9f93`.
+- Живые гейты не прогонялись: нет реальных Telegram/Spotify credentials, тест-канала и Docker daemon. Coverage на реальной библиотеке не измерен; FLAC-транскод проверен только синтетическим fixture. Прод-канал не трогали.
+- Перед live: заполнить `.env`, `bot auth`, `bot coverage --fetch`, `bot backfill --dry-run`, Docker/local Bot API, затем чеклист `docs/RUNBOOK.md`; старые посты прода очистить или подтвердить повторы.
 
 ## Фазы
 
@@ -16,61 +18,61 @@
 - [x] Builder check.
 - [x] Утверждение владельца (4:3, 8 чипов).
 - [x] План написан.
-- [ ] Review плана и выбор способа исполнения.
-- [ ] Реализация.
+- [x] Review плана и выбор способа исполнения (subagent-driven).
+- [x] Реализация.
 
 ### 1. Скелет
 
-- [ ] `pyproject.toml`, зависимости, ruff/mypy/pytest.
-- [ ] Config, logging, SQLite, миграции.
-- [ ] CLI-каркас, `.env.example`, `.gitignore`, `.dockerignore`.
-- [ ] `bot doctor` (env/DB/fonts/ffmpeg/yt-dlp/Deno).
+- [x] `pyproject.toml`, зависимости, ruff/mypy/pytest.
+- [x] Config, logging, SQLite, миграции.
+- [x] CLI-каркас, `.env.example`, `.gitignore`, `.dockerignore`.
+- [x] `bot doctor` (env/DB/fonts/ffmpeg/yt-dlp/Deno).
 
 ### 2. Spotify
 
-- [ ] OAuth PKCE + `bot auth`, refresh-token в SQLite.
-- [ ] Poll liked/playlists, пагинация, 429, active sources.
-- [ ] Нормализация и каскад матчинга.
-- [ ] `bot coverage` + `missing.csv`.
+- [x] OAuth PKCE + `bot auth`, refresh-token в SQLite.
+- [x] Poll liked/playlists, пагинация, 429, active sources.
+- [x] Нормализация и каскад матчинга.
+- [x] `bot coverage` + `missing.csv`.
 
 ### 3. Аудио
 
-- [ ] Local scan `INBOX/`, `files`.
-- [ ] streamrip provider (optional).
-- [ ] yt-dlp provider + Deno/cookies.
-- [ ] Проверка кандидата, транскод M4A AAC 320, лимиты.
-- [ ] `KEEP_AUDIO`, cleanup, disk guard.
+- [x] Local scan `INBOX/`, `files`.
+- [x] streamrip provider (optional, `STREAMRIP_CONFIG`).
+- [x] yt-dlp provider + Deno/cookies.
+- [x] Проверка кандидата, транскод M4A AAC 320, лимиты.
+- [x] `KEEP_AUDIO`, cleanup, disk guard.
 
 ### 4. Карточка
 
-- [ ] Палитра, шрифты, иконки, лицензии.
-- [ ] Раскладка 1440×1080 (4:3), обложка, чипы, панель, декор.
-- [ ] Автоподбор кегля, эллипсис, плейсхолдер.
-- [ ] `bot render --dry-run` → 3 PNG.
+- [x] Палитра, шрифты, иконки, лицензии.
+- [x] Раскладка 1440×1080 (4:3), обложка, чипы, панель, декор.
+- [x] Автоподбор кегля, эллипсис, плейсхолдер.
+- [x] `bot render --dry-run` → 3 PNG.
 
 ### 5. Telegram
 
-- [ ] Sender: photo + audio + thumbnail + caption + Odesli.
-- [ ] Manual handler: file/link, priority, dedup.
-- [ ] Safe publish, delete raw, ЛС владельцу.
-- [ ] Test/prod guard, игнор своих постов.
+- [x] Sender: photo + audio + thumbnail + caption + Odesli.
+- [x] Manual handler: file/link, priority, dedup.
+- [x] Safe publish, delete raw, ЛС владельцу.
+- [x] Test/prod guard, игнор своих постов.
 
 ### 6. Планировщик и эксплуатация
 
-- [ ] Backfill/steady tick, claim, retry, crash recovery.
-- [ ] Backup 7, cleanup, `/healthz`.
-- [ ] Dockerfile, compose, volumes, healthcheck.
-- [ ] Логи без секретов.
+- [x] Backfill/steady tick, claim, retry, crash recovery.
+- [x] Backup 7, cleanup, `/healthz`.
+- [x] Dockerfile, compose, volumes, healthcheck.
+- [x] Логи без секретов.
 
 ### 7. Гейты
 
-- [ ] `ruff check .`
-- [ ] `mypy .`
-- [ ] `pytest -q`
-- [ ] 3 PNG.
-- [ ] Test channel: mp3, flac, link, duplicate, restart, scheduled.
-- [ ] Coverage ≥85% или честный отчёт.
-- [ ] Прод: очистить старые посты (или подтвердить повторы), `PROD_ENABLED=true`, один живой пост.
+- [x] `ruff check .`
+- [x] `mypy .`
+- [x] `pytest -q` (420 passed, 2 skipped)
+- [x] 3 PNG 1440×1080 verified.
+- [ ] Test channel: mp3, flac, link, duplicate, restart, scheduled. **Blocked:** no real tokens/channels.
+- [ ] Coverage ≥85% или честный отчёт. **Blocked:** no Spotify credentials/library.
+- [ ] Прод: очистить старые посты (или подтвердить повторы), `PROD_ENABLED=true`, один живой пост. **Blocked:** no prod approval/credentials.
 
 ## Инварианты
 
