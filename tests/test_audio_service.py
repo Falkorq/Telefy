@@ -118,6 +118,29 @@ async def test_acquirer_rejects_wrong_duration(db, track, tmp_path, monkeypatch)
     assert await db.get_files() == []
 
 
+async def test_acquirer_accepts_isrc_match_despite_duration_drift(
+    db, track, tmp_path, monkeypatch
+):
+    await db.upsert_track(track)
+    candidate = tmp_path / "download.flac"
+    candidate.write_bytes(b"lossless audio")
+    monkeypatch.setattr(
+        "spotify_bot.audio.service.analyze_file",
+        lambda path: _analyzed(Path(path), track, duration_s=230.0, isrc=track.isrc),
+    )
+    acquirer = AudioAcquirer(db, [FakeProvider(candidate)], tmp_path)
+
+    result = await acquirer.acquire(track)
+
+    assert result is not None
+    assert result.path == candidate
+    assert result.file.isrc == track.isrc
+    assert result.file.matched_spotify_id == track.spotify_id
+    files = await db.get_files()
+    assert [file.path for file in files] == [candidate]
+    assert files[0].matched_spotify_id == track.spotify_id
+
+
 async def test_acquirer_rejects_unreadable_candidate(db, track, tmp_path, monkeypatch):
     bad = tmp_path / "bad.m4a"
     bad.write_bytes(b"not audio")

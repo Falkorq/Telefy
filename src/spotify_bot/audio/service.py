@@ -11,6 +11,7 @@ from ..db import Database
 from ..models import AudioFile, Track
 from ..spotify.matcher import (
     MAX_DURATION_DIFF_S,
+    MatchStep,
     best_match,
     duration_diff_s,
     match_file,
@@ -34,8 +35,10 @@ class AudioAcquirer:
 
     A candidate returned by a provider is only accepted after ``analyze_file``
     and the matching cascade agree with the Spotify track. A candidate with a
-    known duration more than three seconds off is rejected even when its
-    metadata matches: that is how live/remix uploads sneak in.
+    known duration more than three seconds off is rejected for normalized or
+    fuzzy matches: that is how live/remix uploads sneak in. An exact ISRC match
+    is authoritative and bypasses the duration guard, matching ``best_match``
+    behavior for indexed files.
     """
 
     def __init__(
@@ -87,7 +90,11 @@ class AudioAcquirer:
                 continue
 
             match = match_file(track, file)
-            if match is not None and not _duration_acceptable(track, file):
+            if (
+                match is not None
+                and match.step is not MatchStep.ISRC
+                and not _duration_acceptable(track, file)
+            ):
                 logger.warning(
                     "rejecting wrong-version candidate %s from %s: duration is %s seconds off",
                     candidate,
@@ -122,6 +129,6 @@ class AudioAcquirer:
 
 
 def _duration_acceptable(track: Track, file: AudioFile) -> bool:
-    """Downloaded candidates must respect the 3s window when duration is known."""
+    """Non-ISRC candidates must respect the 3s window when duration is known."""
     diff = duration_diff_s(track, file)
     return diff is None or diff <= MAX_DURATION_DIFF_S
