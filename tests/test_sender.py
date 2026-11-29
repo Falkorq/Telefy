@@ -35,6 +35,10 @@ class SenderFakeBot:
         self.delete_errors: dict[int, str] = {}
         self.fail_on: str | None = None
         self.username: str | None = None
+        self.thumbnail_path: Path | None = None
+        self.thumbnail_size: tuple[int, int] | None = None
+        self.thumbnail_format: str | None = None
+        self.thumbnail_bytes = 0
 
     async def send_photo(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append("send_photo")
@@ -45,9 +49,17 @@ class SenderFakeBot:
 
     async def send_audio(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append("send_audio")
+        thumbnail = kwargs.get("thumbnail")
+        if isinstance(thumbnail, FSInputFile):
+            thumb_path = Path(thumbnail.path)
+            self.thumbnail_path = thumb_path
+            self.thumbnail_bytes = thumb_path.stat().st_size
+            with Image.open(thumb_path) as image:
+                self.thumbnail_size = image.size
+                self.thumbnail_format = image.format
+        self.sent.append(("send_audio", kwargs))
         if self.fail_on == "send_audio":
             raise RuntimeError("audio failed")
-        self.sent.append(("send_audio", kwargs))
         return SimpleNamespace(message_id=11, chat=SimpleNamespace(id=kwargs["chat_id"]))
 
     async def delete_message(self, chat_id: int, message_id: int) -> bool:
@@ -61,6 +73,8 @@ class SenderFakeBot:
 
     async def get_chat(self, chat_id: int) -> SimpleNamespace:
         self.get_chat_calls.append(chat_id)
+        if self.fail_on == "get_chat":
+            raise RuntimeError("chat lookup failed")
         return SimpleNamespace(id=chat_id, username=self.username)
 
     async def send_message(self, chat_id: int, text: str) -> SimpleNamespace:
@@ -237,6 +251,38 @@ async def test_audio_failure_deletes_photo_and_keeps_raw(
 
 
 @pytest.mark.asyncio
+async def test_audio_failure_with_photo_delete_failure_warns_owner(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+) -> None:
+    fake_bot.fail_on = "send_audio"
+    fake_bot.delete_errors[10] = "Forbidden: message can't be deleted"
+
+    with pytest.raises(SendError):
+        await sender.send_post(
+            CHANNEL_ID,
+            card,
+            audio,
+            cover,
+            manual_track,
+            raw_chat_id=CHANNEL_ID,
+            raw_message_id=5,
+        )
+
+    assert fake_bot.deleted == []
+    assert len(fake_bot.dms) == 1
+    owner_id, text = fake_bot.dms[0]
+    assert owner_id == 1
+    assert str(CHANNEL_ID) in text
+    assert "10" in text
+    assert "вручную" in text
+
+
+@pytest.mark.asyncio
 async def test_photo_failure_leaves_raw_untouched(
     fake_bot: SenderFakeBot,
     sender: TelegramSender,
@@ -314,6 +360,38 @@ async def test_photo_callback_failure_deletes_photo(
 
 
 @pytest.mark.asyncio
+async def test_photo_callback_failure_with_delete_failure_warns_owner(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+) -> None:
+    fake_bot.delete_errors[10] = "Forbidden: message can't be deleted"
+
+    async def on_photo_sent(message_id: int) -> None:
+        raise RuntimeError("db write failed")
+
+    with pytest.raises(SendError):
+        await sender.send_post(
+            CHANNEL_ID,
+            card,
+            audio,
+            cover,
+            manual_track,
+            raw_chat_id=CHANNEL_ID,
+            raw_message_id=5,
+            on_photo_sent=on_photo_sent,
+        )
+
+    assert len(fake_bot.dms) == 1
+    _, text = fake_bot.dms[0]
+    assert str(CHANNEL_ID) in text
+    assert "10" in text
+
+
+@pytest.mark.asyncio
 async def test_thumbnail_is_320_jpeg_under_200kb(
     fake_bot: SenderFakeBot,
     sender: TelegramSender,
@@ -325,14 +403,32 @@ async def test_thumbnail_is_320_jpeg_under_200kb(
 ) -> None:
     await sender.send_post(CHANNEL_ID, card, audio, cover, manual_track)
 
-    thumbnail = fake_bot.sent[1][1]["thumbnail"]
-    assert isinstance(thumbnail, FSInputFile)
-    thumb_path = Path(thumbnail.path)
+    assert fake_bot.thumbnail_path is not None
+    thumb_path = fake_bot.thumbnail_path
     assert thumb_path.parent == settings.state_dir / "tmp"
-    assert thumb_path.stat().st_size < 200 * 1024
-    with Image.open(thumb_path) as image:
-        assert image.size == (320, 320)
-        assert image.format == "JPEG"
+    assert fake_bot.thumbnail_bytes < 200 * 1024
+    assert fake_bot.thumbnail_size == (320, 320)
+    assert fake_bot.thumbnail_format == "JPEG"
+    assert not thumb_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_thumbnail_is_removed_after_audio_failure(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+) -> None:
+    fake_bot.fail_on = "send_audio"
+
+    with pytest.raises(SendError):
+        await sender.send_post(CHANNEL_ID, card, audio, cover, manual_track)
+
+    assert fake_bot.thumbnail_path is not None
+    assert not fake_bot.thumbnail_path.exists()
+
 
 
 @pytest.mark.asyncio
@@ -457,3 +553,16 @@ async def test_post_url_private_channel(
     url = await sender.post_url(-1001234567890, 42)
 
     assert url == "https://t.me/c/1234567890/42"
+
+
+@pytest.mark.asyncio
+async def test_post_url_get_chat_failure_falls_back_to_private(
+    fake_bot: SenderFakeBot, sender: TelegramSender
+) -> None:
+    fake_bot.fail_on = "get_chat"
+
+    url = await sender.post_url(-1001234567890, 42)
+
+    assert url == "https://t.me/c/1234567890/42"
+    assert fake_bot.get_chat_calls == [-1001234567890]
+

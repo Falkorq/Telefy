@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import re
 from collections.abc import AsyncIterator
 from dataclasses import replace
 
@@ -10,6 +12,7 @@ import pytest
 
 from spotify_bot.models import Track
 from spotify_bot.telegram.links import (
+    CAPTION_LIMIT,
     CAPTION_MARKER,
     ODESLI_URL,
     PlatformLinks,
@@ -21,6 +24,12 @@ from spotify_bot.telegram.links import (
 SPOTIFY_URL = "https://open.spotify.com/track/x"
 APPLE_URL = "https://music.apple.com/x"
 YOUTUBE_URL = "https://music.youtube.com/x"
+
+
+def _visible_text(caption: str) -> str:
+    """Text Telegram counts: HTML tags removed, entities decoded."""
+    return html.unescape(re.sub(r"<[^>]+>", "", caption))
+
 
 FULL_ODESLI_PAYLOAD = {
     "linksByPlatform": {
@@ -219,6 +228,66 @@ def test_caption_omits_empty_metadata_line(track: Track) -> None:
 
     assert text.splitlines()[1] == ""
     assert text.splitlines()[2].startswith('<a href="')
+
+
+def test_caption_long_metadata_fits_telegram_limit(track: Track) -> None:
+    long_track = replace(
+        track,
+        title="T" * 400,
+        artist="A" * 400,
+        album="B" * 300,
+    )
+    links = PlatformLinks(SPOTIFY_URL, APPLE_URL, YOUTUBE_URL)
+
+    text = build_caption(long_track, links)
+
+    visible = _visible_text(text)
+    assert len(visible) <= CAPTION_LIMIT
+    assert len(visible.encode("utf-16-le")) // 2 <= CAPTION_LIMIT
+    assert text.endswith(CAPTION_MARKER)
+    assert "…" in text
+    assert f'<a href="{SPOTIFY_URL}">Spotify</a>' in text
+    assert f'<a href="{APPLE_URL}">Apple Music</a>' in text
+    assert f'<a href="{YOUTUBE_URL}">YouTube Music</a>' in text
+
+
+def test_caption_extreme_metadata_truncates_header(track: Track) -> None:
+    extreme = replace(
+        track,
+        title="T" * 3000,
+        artist="A" * 3000,
+        album="B" * 3000,
+    )
+
+    text = build_caption(extreme, PlatformLinks(SPOTIFY_URL, APPLE_URL, YOUTUBE_URL))
+
+    visible = _visible_text(text)
+    assert len(visible) <= CAPTION_LIMIT
+    assert text.endswith(CAPTION_MARKER)
+    header = text.splitlines()[0]
+    assert " — " in header
+    assert header.count("…") == 2
+    assert text.count("<a href=") == 3
+
+
+def test_caption_never_shows_streamrip_platforms(track: Track) -> None:
+    links = PlatformLinks(
+        SPOTIFY_URL,
+        APPLE_URL,
+        YOUTUBE_URL,
+        tidal="https://tidal.com/x",
+        qobuz="https://qobuz.com/x",
+        deezer="https://deezer.com/x",
+    )
+
+    text = build_caption(track, links)
+
+    assert text.count("<a href=") == 3
+    for label in ("Tidal", "Qobuz", "Deezer"):
+        assert label not in text
+    for url in ("https://tidal.com/x", "https://qobuz.com/x", "https://deezer.com/x"):
+        assert url not in text
+
 
 
 @pytest.mark.parametrize(

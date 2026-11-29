@@ -44,6 +44,16 @@ def _safe_name(value: str) -> str:
     return cleaned[:60] or "track"
 
 
+def _remove_temp_file(path: Path | None) -> None:
+    """Remove a temporary artifact; cleanup failures must never fail a post."""
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("cannot remove temporary file %s: %s", path, exc)
+
+
 class TelegramSender:
     """Publishes a prepared card and audio file as one Telegram post."""
 
@@ -84,7 +94,7 @@ class TelegramSender:
             try:
                 await on_photo_sent(photo.message_id)
             except Exception as exc:
-                await self.delete_message(channel_id, photo.message_id)
+                await self._delete_photo_or_warn(channel_id, photo.message_id)
                 raise SendError(f"on_photo_sent failed: {exc}") from exc
 
         thumbnail_path = self._make_thumbnail(cover_path, track.spotify_id)
@@ -103,8 +113,10 @@ class TelegramSender:
                 reply_parameters=ReplyParameters(message_id=photo.message_id),
             )
         except Exception as exc:
-            await self.delete_message(channel_id, photo.message_id)
+            await self._delete_photo_or_warn(channel_id, photo.message_id)
             raise SendError(f"send_audio failed: {exc}") from exc
+        finally:
+            _remove_temp_file(thumbnail_path)
 
         if raw_chat_id is not None and raw_message_id is not None:
             deleted = await self.delete_message(raw_chat_id, raw_message_id)
@@ -149,8 +161,23 @@ class TelegramSender:
             return False
         return True
 
+    async def _delete_photo_or_warn(
+        self, channel_id: int, photo_message_id: int
+    ) -> None:
+        """Delete a partial post's photo; ask the owner to remove it if that fails."""
+        if await self.delete_message(channel_id, photo_message_id):
+            return
+        await self.notify_owner(
+            "Не удалось удалить фото "
+            f"{photo_message_id} в канале {channel_id}; удалите его вручную."
+        )
+
     async def post_url(self, channel_id: int, message_id: int) -> str:
-        """Public or private link to ``message_id``, resolved once per channel."""
+        """Public or private link to ``message_id``, resolved once per channel.
+
+        If ``get_chat`` fails, the private ``t.me/c/...`` form is returned as
+        a best effort without caching the failure, so a later call can retry.
+        """
         if channel_id not in self._chat_usernames:
             try:
                 chat = await self.bot.get_chat(channel_id)
