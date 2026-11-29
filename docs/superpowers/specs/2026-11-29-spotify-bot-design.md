@@ -155,6 +155,8 @@ tracks(
   spotify_url TEXT,
   track_number INTEGER,
   disc_number INTEGER,
+  album_type TEXT,
+  total_tracks INTEGER,
   added_at TEXT,
   primary_source_id INTEGER
 )
@@ -281,7 +283,7 @@ runtime_state(
 
 ### 7.3 Метаданные
 
-- `name`, `artists[].name` (join `, `), `album.name`, `album.release_date` → год, `duration_ms`, `explicit`, `external_ids.isrc`, `external_urls.spotify`, `track_number`, `disc_number`, `album.images[0]`.
+- `name`, `artists[].name` (join `, `), `album.name`, `album.release_date` → год, `duration_ms`, `explicit`, `external_ids.isrc`, `external_urls.spotify`, `track_number`, `disc_number`, `album.album_type`, `album.total_tracks`, `album.images[0]`.
 - Обложка: `images[0]` (640px+); кэш `STATE/cache/covers/<spotify_id>.jpg`; если нет — встроенная обложка файла; если нет — плейсхолдер.
 - Apple Music / YouTube Music: через Odesli (`https://api.song.link/v1-alpha.1/links?url=<spotify_url>`), только реальные ссылки; если Odesli недоступен — только Spotify, без выдуманных URL.
 
@@ -411,9 +413,12 @@ cover: x=80 y=104 520×520 r=32
 eyebrow: x=648 y=100, 26 px #2060A4, "сейчас играет"
 title: x=648 y=152 w=712, 64 px bold #183355, max 2 lines
 artist/album: x=648 y≈300, 40 px #6B7A91, 1 line ellipsis
-chips: x=80 y=680, h=56, gap=12, r=999, bg #EDF1FB
-  year | duration | explicit
-panel: x=80 y=820 w=1280 h=120 r=28 bg #D0F8E0
+chips under cover: x=80 y=680, h=54, gap=10, r=999, bg #EDF1FB
+  year | duration | explicit | quality
+chips right: x=648, first row y=artist_bottom+48, second row y=first+64
+  album type | track N
+  total tracks | disc N
+panel: x=80 y=780 w=1280 h=120 r=28 bg #D0F8E0
   left: icon 40 px + source 34 px #183355
   right: "трек №N" 30 px #2060A4
 footer: x=80 y=1000, 28 px #6B7A91, "yui.fm"
@@ -423,7 +428,10 @@ footer: x=80 y=1000, 28 px #6B7A91, "yui.fm"
 - Обложка 520², radius 32, crop square, LANCZOS, supersampling для скругления.
 - Заголовок: 64 px bold; если не влезает в 2 строки — 58/52/48/44 px; после 44 px — эллипсис. Максимум 2 строки. При ширине 712 px большинство названий влезает в 64 px.
 - Артист · Альбом: 40 px; если не влезает — 36/34/32 px, одна строка, эллипсис. Артисты join `, `.
-- Чипы: год (calendar), длительность (schedule), `explicit` только если true. Текст 28 px; иконка 28 px; паддинги 20/14.
+- Чипы, 8 штук в двух группах:
+  - под обложкой — факты трека: год (calendar), длительность (schedule), `explicit` (только если true), качество (`AAC 320`/`MP3 320` из `files`);
+  - справа под артистом — факты альбома: тип (`Альбом`/`Сингл`/`EP`/`Сборник`), `трек N`, `N треков`, `диск N`.
+  - Текст 26 px, иконка 26 px, паддинги 18/8, gap 10; если данных нет — чип не рисуется, ряд перестраивается. `диск N` показывается, если `disc_number` есть; для синглов можно скрыть конфигом.
 - Панель: слева `♥ Избранное` / `♫ <playlist>` / `↓ Из канала`, справа `трек №N`. Иконка Material Symbols, цвет primary; текст #183355; длинное имя плейлиста — 30 px/эллипсис. Разделение на две стороны использует широкую панель; в ASCII-брифе это была одна строка, здесь — визуальная адаптация.
 - Футер: `yui.fm` 28 px слева; `@yunakiya` 24 px справа, как на референсе. Если владелец захочет строго по старому брифу — оставить только `yui.fm`.
 - Декор: мятная волна внизу слева (тонкая, за футером), перивинкловый блоб-цветок сверху справа, полупрозрачные, за текстом; мягкие спаркли. Не перекрывать текст и чипы.
@@ -432,7 +440,7 @@ footer: x=80 y=1000, 28 px #6B7A91, "yui.fm"
 ### 9.4 Шрифты и иконки
 
 - Inter 700/500/400 (кириллица) или Roboto Flex; статические TTF, чтобы Pillow не зависел от variable-font API.
-- Material Symbols Rounded: иконки `favorite`, `queue_music`, `download`, `calendar_today`, `schedule`, `explicit`, `location_on` (если нужно). Пререндер в PNG 2×/3× на этапе сборки, в рантайме без интернета.
+- Material Symbols Rounded: иконки `favorite`, `queue_music`, `download`, `calendar_today`, `schedule`, `explicit`, `album`, `music_note`, `graphic_eq`, `location_on` (если нужно). Пререндер в PNG 2×/3× на этапе сборки, в рантайме без интернета.
 - Лицензии: Inter OFL, Material Symbols Apache 2.0 — в `FONTS/LICENSES/`.
 - `FONTS/` монтируется read-only; шрифты также пекутся в образ как fallback.
 
@@ -705,7 +713,7 @@ LOG_LEVEL=INFO
 
 ## 18. Что нужно от владельца
 
-- `ref.png` — положить в `docs/ref.png` (в чате приложен; в репозитории пока нет).
+- `ref.png` — уже в `docs/ref.png`; визуальный target — `docs/preview/card-mockup.png` (4:3, 8 чипов).
 - Spotify app: `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, добавить redirect URI.
 - Telegram: токен бота, ID тест-канала и прод-канала, `TG_OWNER_ID`; бот — админ с post/delete.
 - `TELEGRAM_API_ID`/`TELEGRAM_API_HASH` — обязательны для локального Bot API (FLAC-дропы); получить на my.telegram.org.
