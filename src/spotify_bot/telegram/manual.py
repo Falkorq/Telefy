@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from dataclasses import dataclass
@@ -11,8 +12,13 @@ from typing import Literal
 from ..audio.analyze import analyze_file
 from ..config import Settings
 from ..db import Database
+from ..models import (
+    Job,
+    ManualIngestStatus,
+    Post,
+    Track,
+)
 from ..models import ManualIngest as ManualIngestRecord
-from ..models import ManualIngestStatus, Post, Track
 from ..queue import JobQueue
 from ..spotify.client import SpotifyClient
 from .download import FileTooLarge, TelegramFileDownloader
@@ -130,6 +136,20 @@ class ManualIngest:
             if duplicate is not None:
                 return await self._duplicate(req, ingest, track, duplicate)
 
+            existing_job = await self.db.find_job_for_manual(
+                req.channel_id,
+                track.spotify_id if track is not None else None,
+                req.file_unique_id,
+            )
+            if (
+                existing_job is not None
+                and existing_job.kind == "manual"
+                and existing_job.status in ("pending", "processing")
+            ):
+                return await self._already_queued(
+                    req, ingest, track, existing_job
+                )
+
             await self.queue.enqueue_manual(
                 channel_id=req.channel_id,
                 spotify_id=track.spotify_id if track is not None else None,
@@ -148,7 +168,7 @@ class ManualIngest:
             )
             return IngestOutcome("queued", spotify_id, message)
         except FileTooLarge as exc:
-            text = f"Файл слишком большой, публикация отменена: {exc}"
+            text = f"Публикация отменена: {exc}"
             await self._fail(ingest_key, spotify_id, text)
             return IngestOutcome("failed", spotify_id, text)
         except Exception as exc:
@@ -177,7 +197,7 @@ class ManualIngest:
             return None, None
 
         file_path = await self._download(req, file_id)
-        audio = analyze_file(file_path)
+        audio = await asyncio.to_thread(analyze_file, file_path)
         duration_ms = (
             int(audio.duration_s * 1000) if audio.duration_s is not None else None
         )
@@ -207,6 +227,47 @@ class ManualIngest:
             spotify_id=spotify_id,
             file_unique_id=req.file_unique_id,
         )
+
+    async def _already_queued(
+        self,
+        req: IngestRequest,
+        ingest: ManualIngestRecord,
+        track: Track | None,
+        job: Job,
+    ) -> IngestOutcome:
+        """Reject a second drop without disturbing the pending manual job."""
+        text = "Уже в очереди"
+        if job.raw_chat_id is not None and job.raw_message_id is not None:
+            try:
+                link = await self.sender.post_url(
+                    job.raw_chat_id, job.raw_message_id
+                )
+            except Exception:
+                logger.exception("cannot build a link for the queued drop")
+            else:
+                text = f"{text}: {link}"
+
+        try:
+            deleted = await self.sender.delete_message(
+                req.channel_id, req.message_id
+            )
+        except Exception:
+            logger.exception(
+                "cannot delete the duplicate raw message %s", req.message_id
+            )
+            deleted = False
+        if deleted is False:
+            text += ". Исходное сообщение удалить не удалось."
+
+        await self.sender.notify_owner(text)
+        spotify_id = track.spotify_id if track is not None else job.spotify_id
+        await self._mark(ingest.ingest_key, "duplicate", spotify_id)
+        logger.info(
+            "manual ingest %s is already queued as job %s",
+            ingest.ingest_key,
+            job.id,
+        )
+        return IngestOutcome("duplicate", spotify_id, text)
 
     async def _duplicate(
         self,

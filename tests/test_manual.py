@@ -238,6 +238,50 @@ async def test_same_message_id_in_another_channel_is_not_replay(
 
 
 @pytest.mark.asyncio
+async def test_second_drop_of_unpublished_track_keeps_original_job(
+    db: Database,
+    manual: ManualIngest,
+    fake_spotify: FakeSpotify,
+    fake_sender: Any,
+) -> None:
+    first = await manual.handle(link_request())
+    original = await db.fetch_one("SELECT id, raw_message_id, status FROM jobs")
+
+    second = await manual.handle(link_request(message_id=11, update_id=2))
+
+    assert first.status == "queued"
+    assert second.status == "duplicate"
+    assert second.spotify_id == TRACK_ID
+    assert second.message is not None and "очеред" in second.message.lower()
+    assert fake_sender.deleted == [(CHANNEL_ID, 11)]
+    assert "в очереди" in fake_sender.dm_text.lower()
+    assert f"https://t.me/c/{CHANNEL_ID}/7" in fake_sender.dm_text
+    assert fake_spotify.get_calls == [TRACK_ID, TRACK_ID]
+
+    jobs = await db.fetch_all("SELECT * FROM jobs")
+    assert len(jobs) == 1
+    job = jobs[0]
+    assert original is not None
+    assert job["id"] == original["id"]
+    assert job["kind"] == "manual"
+    assert job["status"] == "pending"
+    assert job["raw_chat_id"] == CHANNEL_ID
+    assert job["raw_message_id"] == 7
+    assert (
+        await db.scalar(
+            "SELECT status FROM manual_ingest WHERE ingest_key='200:7'"
+        )
+        == "queued"
+    )
+    assert (
+        await db.scalar(
+            "SELECT status FROM manual_ingest WHERE ingest_key='200:11'"
+        )
+        == "duplicate"
+    )
+
+
+@pytest.mark.asyncio
 async def test_duplicate_by_spotify_id_deletes_raw_and_dms(
     db: Database, manual: ManualIngest, fake_sender: Any
 ) -> None:
@@ -387,13 +431,17 @@ async def test_file_too_large_fails_keeps_raw_and_dms(
     downloader: FakeDownloader,
     fake_sender: Any,
 ) -> None:
-    downloader.error = FileTooLarge("big")
+    downloader.error = FileTooLarge(
+        "файл слишком большой: 99.0 МБ (лимит 20 МБ)"
+    )
 
     out = await manual.handle(file_request())
 
     assert out.status == "failed"
     assert fake_sender.deleted == []
     assert "слишком" in fake_sender.dm_text.lower()
+    assert "Публикация отменена" in fake_sender.dm_text
+    assert fake_sender.dm_text.lower().count("слишком") == 1
     assert await db.scalar("SELECT COUNT(*) FROM jobs") == 0
     ingest = await db.fetch_one("SELECT status FROM manual_ingest WHERE ingest_key='200:8'")
     assert ingest == {"status": "failed"}
