@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Protocol, cast
+from typing import Any, Protocol, cast
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from .backup import backup_database
 from .config import Settings
 from .db import Database
-from .models import Job, Post
+from .models import Job, Post, utcnow_iso
+from .publish import SENDING_KEY_PREFIX, parse_sending_state, post_from_sending_state
 from .queue import JobQueue
 from .telegram.health import HealthState
 from .telegram.sender import TelegramSender
@@ -26,6 +28,7 @@ STEADY_INTERVAL_H = 3
 PROCESSING_STALE_S = 10 * 60
 MANUAL_RECONCILE_AGE_S = 10 * 60
 TMP_MAX_AGE_S = 24 * 60 * 60
+CARD_MAX_AGE_S = 30 * 24 * 60 * 60
 POLL_FAILURE_DM_THRESHOLD = 3
 RECONCILE_DM_TEXT = (
     "Не удалось поставить ручной дроп в очередь — перекинь ещё раз."
@@ -116,9 +119,11 @@ class Scheduler:
         """Recover a previous crash before the first poll/publish.
 
         At startup there is no other publisher, so every ``processing`` job is
-        stale. Orphan photos from a crash after ``sendPhoto`` are removed and
-        queued manual ingests with no job are reconciled.
+        stale. Jobs with a durable ``sending`` intent are finalized first:
+        audio-stage posts are recorded instead of resent, and photo-stage
+        photos are removed. Queued manual ingests with no job are reconciled.
         """
+        await self._recover_sending_states()
         await self.db.execute(
             "UPDATE jobs SET status='pending', updated_at=? "
             "WHERE status='processing'",
@@ -126,6 +131,129 @@ class Scheduler:
         )
         await self._cleanup_orphan_photos()
         await self.reconcile_manual_ingests()
+
+    async def _recover_sending_states(self) -> int:
+        """Finalize or roll back sends interrupted between photo and posts."""
+        rows = await self.db.fetch_all(
+            "SELECT key, value FROM runtime_state "
+            f"WHERE key LIKE '{SENDING_KEY_PREFIX}%'"
+        )
+        recovered = 0
+        for row in rows:
+            key = str(row["key"])
+            state = parse_sending_state(str(row["value"]))
+            job_id_raw = key.removeprefix(SENDING_KEY_PREFIX)
+            job_id = int(job_id_raw) if job_id_raw.isdigit() else None
+            if job_id is None and state is not None:
+                candidate = state.get("job_id")
+                job_id = int(candidate) if isinstance(candidate, int) else None
+            if state is None:
+                logger.warning("malformed sending state %s=%s", key, row["value"])
+                await self.db.execute(
+                    "DELETE FROM runtime_state WHERE key=?", (key,)
+                )
+                continue
+
+            stage = state.get("stage")
+            if stage == "audio":
+                await self._recover_audio_sending(key, job_id, state)
+                recovered += 1
+                continue
+
+            if stage == "photo":
+                deleted = await self._delete_sending_photo(state)
+                if not deleted:
+                    # Keep the intent: a retry must clear the photo first.
+                    continue
+            if job_id is not None:
+                await self.db.execute(
+                    "DELETE FROM runtime_state WHERE key IN (?, ?)",
+                    (key, f"orphan_photo:{job_id}"),
+                )
+            else:
+                await self.db.execute(
+                    "DELETE FROM runtime_state WHERE key=?", (key,)
+                )
+
+        return recovered
+
+    async def _recover_audio_sending(
+        self, key: str, job_id: int | None, state: dict[str, Any]
+    ) -> None:
+        """A crash after audio: record the post and mark the job done."""
+        try:
+            post = post_from_sending_state(state)
+        except (KeyError, TypeError, ValueError):
+            logger.exception("cannot rebuild post from sending state %s", key)
+            return
+
+        existing = await self.db.get_post(
+            post.channel_id,
+            spotify_id=post.spotify_id,
+            file_unique_id=post.file_unique_id,
+        )
+        try:
+            async with self.db.transaction():
+                if existing is None:
+                    await self.db.insert_post(post)
+                if job_id is not None:
+                    await self.db.execute(
+                        "UPDATE jobs SET status='done', last_error=NULL, "
+                        "available_at=NULL, updated_at=? WHERE id=?",
+                        (utcnow_iso(), job_id),
+                    )
+                    await self.db.execute(
+                        "DELETE FROM runtime_state WHERE key IN (?, ?)",
+                        (key, f"orphan_photo:{job_id}"),
+                    )
+                else:
+                    await self.db.execute(
+                        "DELETE FROM runtime_state WHERE key=?", (key,)
+                    )
+        except sqlite3.IntegrityError:
+            # Another row owns the same Spotify/file identity. The live post
+            # still exists; leave the marker for a human instead of guessing.
+            logger.exception("cannot insert recovered post from %s", key)
+            return
+
+        if job_id is not None:
+            raw_chat_id = state.get("raw_chat_id")
+            raw_message_id = state.get("raw_message_id")
+            if raw_chat_id is not None and raw_message_id is not None:
+                sender = self._sender()
+                if sender is not None:
+                    deleted = await sender.delete_message(
+                        int(raw_chat_id), int(raw_message_id)
+                    )
+                    if deleted is False:
+                        await self._notify(
+                            "Пост восстановлен, но исходное сообщение "
+                            f"{raw_message_id} удалить не удалось."
+                        )
+                await self.db.execute(
+                    "UPDATE manual_ingest SET status='posted' "
+                    "WHERE ingest_key=?",
+                    (f"{post.channel_id}:{raw_message_id}",),
+                )
+        logger.warning("recovered audio-stage post %s from %s", post.post_key, key)
+
+    async def _delete_sending_photo(self, state: dict[str, Any]) -> bool:
+        channel_id = state.get("channel_id")
+        photo_id = state.get("photo_message_id")
+        if channel_id is None or photo_id is None:
+            return True
+        sender = self._sender()
+        if sender is None:
+            logger.warning("no sender to remove a sending-stage photo")
+            return False
+        deleted = await sender.delete_message(int(channel_id), int(photo_id))
+        if deleted is False:
+            await self._notify(
+                f"Не удалось удалить фото {photo_id} в канале "
+                f"{channel_id}; удалите его вручную."
+            )
+            return False
+        return True
 
     async def reconcile_manual_ingests(self) -> int:
         """Fail stale ``queued`` ingests that never produced a job.
@@ -249,9 +377,20 @@ class Scheduler:
             await self._last_at("last_backfill_at"),
             self.settings.backfill_interval_min * 60,
         ):
-            job = await self.queue.claim(self.channel_id, kind="backfill")
-            if job is not None:
-                if await self._publish_one(job):
+            published = False
+            claimed_any = False
+            batch = max(1, self.settings.backfill_batch_size)
+            for _ in range(batch):
+                job = await self.queue.claim(self.channel_id, kind="backfill")
+                if job is None:
+                    break
+                claimed_any = True
+                if not await self._publish_one(job):
+                    # Do not drain the batch through a broken channel.
+                    break
+                published = True
+            if claimed_any:
+                if published:
                     await self._set_last("last_backfill_at", now)
                 return
 
@@ -305,16 +444,59 @@ class Scheduler:
             "WHERE status='processing' AND updated_at <= ?",
             (now_iso, processing_cutoff),
         )
+        # A track removed while its job was failed/missing can never become
+        # publishable again; cancel it so a later re-add can enqueue anew.
+        await self.db.execute(
+            "UPDATE jobs SET status='cancelled', updated_at=? "
+            "WHERE status IN ('failed', 'missing') "
+            "AND kind IN ('backfill', 'steady') "
+            "AND spotify_id IS NOT NULL "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM track_sources AS s "
+            "  WHERE s.spotify_id = jobs.spotify_id AND s.active = 1"
+            ")",
+            (now_iso,),
+        )
         # Failed and missing jobs are retried once their backoff has elapsed.
+        # Scheduled jobs whose track lost every active source must not come
+        # back to life between polls; manual jobs always retry.
         await self.db.execute(
             "UPDATE jobs SET status='pending', available_at=NULL, updated_at=? "
             "WHERE status IN ('failed', 'missing') "
-            "AND (available_at IS NULL OR available_at <= ?)",
+            "AND (available_at IS NULL OR available_at <= ?) "
+            "AND (kind='manual' OR EXISTS ("
+            "  SELECT 1 FROM track_sources AS s "
+            "  WHERE s.spotify_id = jobs.spotify_id AND s.active = 1"
+            "))",
             (now_iso, now_iso),
         )
         self._cleanup_tmp(now)
+        await self._cleanup_cards(now)
         await self._cleanup_orphan_photos()
         await self.reconcile_manual_ingests()
+
+    async def _cleanup_cards(self, now: float) -> None:
+        """Delete old card files that no ``posts`` row references."""
+        cards = self.settings.state_dir / "cards"
+        if not cards.is_dir():
+            return
+        rows = await self.db.fetch_all(
+            "SELECT card_path FROM posts WHERE card_path IS NOT NULL"
+        )
+        referenced = {str(row["card_path"]) for row in rows}
+        cutoff = now - CARD_MAX_AGE_S
+        for path in cards.rglob("*"):
+            try:
+                if (
+                    path.is_file()
+                    and str(path) not in referenced
+                    and path.stat().st_mtime < cutoff
+                ):
+                    path.unlink(missing_ok=True)
+            except OSError:
+                logger.warning(
+                    "cannot remove stale card %s", path, exc_info=True
+                )
 
     def _cleanup_tmp(self, now: float) -> None:
         tmp = self.settings.state_dir / "tmp"
@@ -353,6 +535,13 @@ class Scheduler:
             job_id_raw = key.removeprefix("orphan_photo:")
             job_done = False
             if job_id_raw.isdigit():
+                sending = await self.db.get_state(
+                    f"{SENDING_KEY_PREFIX}{job_id_raw}"
+                )
+                if sending is not None:
+                    # Recovery owns this photo; deleting it now would destroy
+                    # a post whose audio is already live.
+                    continue
                 job_done = (
                     await self.db.scalar(
                         "SELECT status FROM jobs WHERE id=?",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import replace
 from pathlib import Path
@@ -28,6 +29,8 @@ from spotify_bot.models import (
 )
 from spotify_bot.publish import PublishError, PublishService, track_from_file
 from spotify_bot.queue import JobQueue
+from spotify_bot.scheduler import Scheduler
+from spotify_bot.telegram.health import HealthState
 from spotify_bot.telegram.sender import SendError
 
 CHANNEL_ID = 200
@@ -339,6 +342,53 @@ async def test_publish_manual_drop_uses_file_key_updates_ingest_and_cleans_raw(
 
 
 @pytest.mark.asyncio
+async def test_manual_spotify_drop_uses_channel_panel_and_global_position(
+    db: Database,
+    settings: Settings,
+    track: Track,
+    fake_services: Any,
+) -> None:
+    track = replace(track, duration_ms=1_040)
+    await db.upsert_track(track)
+    await db.upsert_source(
+        TrackSource(
+            spotify_id=track.spotify_id,
+            collection_type="liked",
+            collection_name="Избранное",
+            position=5,
+        )
+    )
+    await db.insert_post(
+        Post(
+            channel_id=CHANNEL_ID,
+            post_key="file:previous",
+            file_unique_id="previous",
+            posted_at=utcnow_iso(),
+        )
+    )
+    source_audio = write_mp3(
+        settings.inbox_dir / "u1.mp3",
+        title=track.title,
+        artist=track.artist,
+    )
+    await _record_ingest(db)
+    job = await _manual_job(
+        db,
+        source_audio,
+        spotify_id=track.spotify_id,
+        file_unique_id="u1",
+    )
+
+    post = await fake_services.service.publish_job(job)
+
+    card = fake_services.renderer.calls[0]
+    assert card.source_icon == "download"
+    assert card.source_name == "Из канала"
+    assert card.track_position == 2
+    assert post.post_key == f"spotify:{track.spotify_id}"
+
+
+@pytest.mark.asyncio
 async def test_publish_audio_failure_keeps_raw_and_marks_job_and_ingest_failed(
     db: Database,
     settings: Settings,
@@ -572,7 +622,8 @@ async def test_existing_post_skips_send_and_marks_job_done(
     post = await fake_services.service.publish_job(job)
 
     assert post == existing
-    assert fake_services.sender.calls == []
+    assert fake_services.sender.calls == ["delete_message"]
+    assert (CHANNEL_ID, 7) in fake_services.sender.deleted
     assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
     assert (
         await db.scalar("SELECT status FROM manual_ingest WHERE ingest_key='200:7'")
@@ -605,6 +656,91 @@ async def test_duplicate_complete_keeps_photo_and_marks_job_done(
     assert (CHANNEL_ID, 10) not in fake_services.sender.deleted
     assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
     assert "Ошибка" not in fake_services.sender.dm_text
+
+
+@pytest.mark.asyncio
+async def test_retry_with_audio_intent_finalizes_without_resending(
+    db: Database,
+    track: Track,
+    fake_services: Any,
+) -> None:
+    job = await _scheduled_job(db, track, kind="steady")
+    state = {
+        "job_id": job.id,
+        "channel_id": CHANNEL_ID,
+        "post_key": f"spotify:{track.spotify_id}",
+        "spotify_id": track.spotify_id,
+        "file_unique_id": None,
+        "card_path": None,
+        "raw_chat_id": None,
+        "raw_message_id": None,
+        "photo_message_id": 10,
+        "audio_message_id": 11,
+        "stage": "audio",
+        "posted_at": utcnow_iso(),
+    }
+    await db.set_state(f"sending:{job.id}", json.dumps(state))
+
+    post = await fake_services.service.publish_job(job)
+
+    assert post.photo_message_id == 10
+    assert post.audio_message_id == 11
+    assert fake_services.sender.calls == []
+    assert await db.scalar("SELECT COUNT(*) FROM posts") == 1
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
+    assert await db.get_state(f"sending:{job.id}") is None
+
+
+@pytest.mark.asyncio
+async def test_crash_after_audio_recovers_post_without_deleting_photo(
+    db: Database,
+    settings: Settings,
+    track: Track,
+    tmp_path: Path,
+    fake_services: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_services.acquirer.path = write_mp3(tmp_path / "download.mp3")
+    job = await _scheduled_job(db, track, kind="steady")
+
+    async def crash(*args: Any, **kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(fake_services.service, "_complete_job", crash)
+    with pytest.raises(KeyboardInterrupt):
+        await fake_services.service.publish_job(job)
+
+    raw_state = await db.get_state(f"sending:{job.id}")
+    assert raw_state is not None
+    state = json.loads(raw_state)
+    assert state["stage"] == "audio"
+    assert state["photo_message_id"] == 10
+    assert state["audio_message_id"] == 11
+    assert await db.scalar("SELECT COUNT(*) FROM posts") == 0
+    assert (CHANNEL_ID, 10) not in fake_services.sender.deleted
+
+    publisher = SimpleNamespace(sender=fake_services.sender)
+    scheduler = Scheduler(
+        db,
+        JobQueue(db),
+        publisher,  # type: ignore[arg-type]
+        SimpleNamespace(),  # type: ignore[arg-type]
+        settings,
+        HealthState(),
+    )
+    await scheduler.startup_recovery()
+
+    post = await db.get_post(CHANNEL_ID, spotify_id=track.spotify_id)
+    assert post is not None
+    assert post.photo_message_id == 10
+    assert post.audio_message_id == 11
+    assert await db.scalar("SELECT COUNT(*) FROM posts") == 1
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "done"
+    assert await db.get_state(f"sending:{job.id}") is None
+    assert await db.get_state(f"orphan_photo:{job.id}") is None
+    assert (CHANNEL_ID, 10) not in fake_services.sender.deleted
+    assert fake_services.sender.calls == ["send_photo", "send_audio"]
+    assert await JobQueue(db).claim(CHANNEL_ID) is None
 
 
 @pytest.mark.asyncio

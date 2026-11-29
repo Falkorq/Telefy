@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sqlite3
+import stat
 from pathlib import Path
 
 import pytest
@@ -68,6 +69,19 @@ def test_backup_rerun_same_day_overwrites_in_place(tmp_path: Path) -> None:
 
     assert first == second
     assert len(list(backup_dir.glob("spotify-*.sqlite3"))) == 1
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX permission bits are not meaningful on Windows"
+)
+def test_backup_and_directory_are_owner_only(tmp_path: Path) -> None:
+    source = make_db(tmp_path / "spotify.db")
+    backup_dir = tmp_path / "STATE" / "backup"
+
+    target = backup_database(source, backup_dir)
+
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert stat.S_IMODE(backup_dir.stat().st_mode) == 0o700
 
 
 def test_backup_missing_source_raises(tmp_path: Path) -> None:

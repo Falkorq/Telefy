@@ -1,5 +1,8 @@
+import os
 import sqlite3
+import stat
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -146,6 +149,61 @@ async def test_get_active_tracks_excludes_inactive_sources(db, track):
 
     await db.execute("update track_sources set active=0")
     assert await db.get_active_tracks(200) == []
+
+
+@pytest.mark.asyncio
+async def test_get_primary_source_skips_inactive_sources(db, track):
+    await db.upsert_track(track)
+    await db.upsert_source(
+        TrackSource(
+            spotify_id=track.spotify_id,
+            collection_type="playlist",
+            collection_id="playlist-1",
+            collection_name="Old playlist",
+            position=3,
+        )
+    )
+    playlist_id = await db.scalar("select id from track_sources")
+    await db.execute(
+        "update track_sources set active=0 where id=?", (playlist_id,)
+    )
+    await db.execute(
+        "update tracks set primary_source_id=? where spotify_id=?",
+        (playlist_id, track.spotify_id),
+    )
+
+    assert await db.get_primary_source(track.spotify_id) is None
+
+    await db.upsert_source(
+        TrackSource(
+            spotify_id=track.spotify_id,
+            collection_type="liked",
+            collection_id="liked",
+            collection_name="Избранное",
+            position=1,
+        )
+    )
+    primary = await db.get_primary_source(track.spotify_id)
+    assert primary is not None
+    assert primary.collection_type == "liked"
+
+
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX permission bits are not meaningful on Windows"
+)
+@pytest.mark.asyncio
+async def test_database_and_state_dir_are_owner_only(db, settings):
+    await db.execute(
+        "insert into runtime_state (key, value, updated_at) values (?, ?, ?)",
+        ("probe", "1", "2026-11-29T00:00:00+00:00"),
+    )
+
+    assert stat.S_IMODE(settings.state_dir.stat().st_mode) == 0o700
+    assert stat.S_IMODE(db.path.stat().st_mode) == 0o600
+    for suffix in ("-wal", "-shm"):
+        path = Path(f"{db.path}{suffix}")
+        if path.exists():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
 
 
 @pytest.mark.asyncio

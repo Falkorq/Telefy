@@ -28,9 +28,11 @@ from spotify_bot.coverage import CoverageReport
 from spotify_bot.db import Database
 from spotify_bot.models import AudioFile, Job, Post, Track, TrackSource
 from spotify_bot.queue import JobQueue
+from spotify_bot.scheduler import Scheduler
 from spotify_bot.spotify.auth import SpotifyAuth, SpotifyTokens
 from spotify_bot.spotify.matcher import MatchStep
 from spotify_bot.spotify.poll import PollResult
+from spotify_bot.telegram.health import HealthState
 
 REPO_FONTS = Path(__file__).resolve().parents[1] / "FONTS"
 CHANNEL = 200
@@ -573,6 +575,78 @@ def test_publish_once_claims_and_publishes(
     assert "Published spotify:" in result.output
     job = _query_one(settings, "SELECT status FROM jobs")
     assert job is not None and job["status"] == "processing"
+
+
+def test_publish_once_resets_cadence_so_scheduler_does_not_double_post(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, track: Track
+) -> None:
+    settings = _settings_with_fonts(settings)
+    second = replace(
+        track, spotify_id="sp-track-2", title="Second track"
+    )
+    _seed_track(settings, track, job_kind="backfill")
+    _seed_track(settings, second, job_kind="backfill")
+    published: list[Job] = []
+
+    class FakeService:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+        async def publish_job(self, job: Job) -> Post:
+            published.append(job)
+            return Post(
+                channel_id=job.channel_id,
+                post_key=f"spotify:{job.spotify_id}",
+                spotify_id=job.spotify_id,
+                photo_message_id=10,
+                audio_message_id=11,
+            )
+
+    monkeypatch.setattr(
+        cli, "build_context", lambda: FakeContext(settings, sender=object())
+    )
+    monkeypatch.setattr(cli, "PublishService", FakeService)
+
+    result = _invoke(["publish", "--once"])
+
+    assert result.exit_code == 0, result.output
+    assert len(published) == 1
+
+    async def tick() -> int:
+        db = Database(settings.db_path)
+        await db.connect()
+        await db.migrate()
+        try:
+            assert float(
+                await db.get_state(f"last_backfill_at:{CHANNEL}")
+            )
+            assert float(
+                await db.get_state(f"last_steady_at:{CHANNEL}")
+            )
+
+            class FakePublisher:
+                sender = None
+                calls = 0
+
+                async def publish_job(self, job: Job) -> Post:
+                    self.calls += 1
+                    return Post(channel_id=job.channel_id, post_key="test")
+
+            publisher = FakePublisher()
+            scheduler = Scheduler(
+                db,
+                JobQueue(db),
+                publisher,  # type: ignore[arg-type]
+                SimpleNamespace(),  # type: ignore[arg-type]
+                settings,
+                HealthState(),
+            )
+            await scheduler.publish_tick()
+            return publisher.calls
+        finally:
+            await db.close()
+
+    assert asyncio.run(tick()) == 0
 
 
 def test_publish_spotify_creates_manual_job_and_persists_track(

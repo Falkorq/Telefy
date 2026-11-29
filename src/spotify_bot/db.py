@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sqlite3
 from collections.abc import AsyncIterator, Collection, Sequence
 from contextlib import asynccontextmanager
@@ -153,8 +154,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_file_unique
 
 MIGRATIONS: tuple[str, ...] = (MIGRATION_1,)
 
+DB_FILE_MODE = 0o600
+STATE_DIR_MODE = 0o700
+
 # Identity of one Spotify collection entry: (spotify_id, collection_type, collection_id).
 SourceKey = tuple[str, str, str | None]
+
+
+def _chmod_best_effort(path: Path, mode: int) -> None:
+    """Apply POSIX permissions; Windows and some mounts ignore them."""
+    if str(path) == ":memory:":
+        return
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 
 
 class Database:
@@ -175,12 +189,16 @@ class Database:
     async def connect(self) -> None:
         if self._conn is not None:
             return
-        if str(self.path) != ":memory:":
+        is_file = str(self.path) != ":memory:"
+        if is_file:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = await aiosqlite.connect(self.path)
-        conn.row_factory = aiosqlite.Row
-        self._conn = conn
+            _chmod_best_effort(self.path.parent, STATE_DIR_MODE)
+        previous_umask = os.umask(0o077)
+        conn: aiosqlite.Connection | None = None
         try:
+            conn = await aiosqlite.connect(self.path)
+            conn.row_factory = aiosqlite.Row
+            self._conn = conn
             for pragma in (
                 "PRAGMA journal_mode=WAL",
                 "PRAGMA busy_timeout=5000",
@@ -190,9 +208,30 @@ class Database:
                     await cursor.fetchone()
             await conn.commit()
         except Exception:
-            await conn.close()
+            if conn is not None:
+                await conn.close()
             self._conn = None
             raise
+        finally:
+            os.umask(previous_umask)
+        self.restrict_permissions()
+
+    def restrict_permissions(self) -> None:
+        """Make the DB, WAL and SHM owner-only, and ``STATE/`` 0700.
+
+        SQLite creates ``-wal``/``-shm`` lazily, so this is also called by
+        ``bot auth`` after the token write.
+        """
+        if str(self.path) == ":memory:":
+            return
+        _chmod_best_effort(self.path.parent, STATE_DIR_MODE)
+        for candidate in (
+            self.path,
+            Path(f"{self.path}-wal"),
+            Path(f"{self.path}-shm"),
+        ):
+            if candidate.exists():
+                _chmod_best_effort(candidate, DB_FILE_MODE)
 
     async def close(self) -> None:
         if self._conn is None:
@@ -316,6 +355,9 @@ class Database:
             except Exception:
                 await conn.rollback()
                 raise
+        # WAL/SHM are created lazily by the first write (usually this
+        # migration), so re-apply the owner-only modes after committing.
+        self.restrict_permissions()
 
     async def set_state(self, key: str, value: Any) -> None:
         await self.execute(
@@ -727,7 +769,7 @@ class Database:
         )
         if track is not None and track["primary_source_id"] is not None:
             row = await self.fetch_one(
-                "SELECT * FROM track_sources WHERE id=?",
+                "SELECT * FROM track_sources WHERE id=? AND active=1",
                 (track["primary_source_id"],),
             )
             if row is not None:
@@ -735,7 +777,7 @@ class Database:
         row = await self.fetch_one(
             """
             SELECT * FROM track_sources
-            WHERE spotify_id=?
+            WHERE spotify_id=? AND active=1
             ORDER BY
               CASE collection_type
                 WHEN 'manual' THEN 0

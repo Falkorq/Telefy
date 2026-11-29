@@ -2,16 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 from uuid import uuid4
 
 import httpx
 from aiogram import Bot
 from aiogram.enums import ParseMode
+from aiogram.exceptions import (
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import FSInputFile, ReplyParameters
 from PIL import Image, ImageOps
 
@@ -22,10 +29,20 @@ from .links import PlatformLinks, build_caption, fetch_platform_links, format_po
 MAX_THUMBNAIL_BYTES = 200 * 1024
 THUMBNAIL_SIZE = (320, 320)
 THUMBNAIL_QUALITIES = (85, 80, 75, 70, 65, 60, 55, 50, 45, 40, 35)
+SEND_MAX_ATTEMPTS = 5
+SEND_RETRY_CAP_S = 60
 
 logger = logging.getLogger(__name__)
 
 PhotoSentHook = Callable[[int], Awaitable[None]]
+AudioSentHook = Callable[[int], Awaitable[None]]
+
+T = TypeVar("T")
+
+
+async def _sleep(seconds: float) -> None:
+    """Indirection so retry tests do not wait in real time."""
+    await asyncio.sleep(seconds)
 
 
 class SendError(RuntimeError):
@@ -73,6 +90,7 @@ class TelegramSender:
         raw_chat_id: int | None = None,
         raw_message_id: int | None = None,
         on_photo_sent: PhotoSentHook | None = None,
+        on_audio_sent: AudioSentHook | None = None,
     ) -> PostLink:
         """Publish photo then audio; delete the raw post only after success."""
         links = await self._platform_links(track)
@@ -81,11 +99,13 @@ class TelegramSender:
         )
 
         try:
-            photo = await self.bot.send_photo(
-                chat_id=channel_id,
-                photo=FSInputFile(card_path),
-                caption=caption,
-                parse_mode=ParseMode.HTML,
+            photo = await self._with_retry(
+                lambda: self.bot.send_photo(
+                    chat_id=channel_id,
+                    photo=FSInputFile(card_path),
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                )
             )
         except Exception as exc:
             raise SendError(f"send_photo failed: {exc}") from exc
@@ -99,24 +119,39 @@ class TelegramSender:
 
         thumbnail_path = self._make_thumbnail(cover_path, track.spotify_id)
         try:
-            audio = await self.bot.send_audio(
-                chat_id=channel_id,
-                audio=FSInputFile(audio_path),
-                performer=track.artist or None,
-                title=track.title or None,
-                duration=(
-                    track.duration_ms // 1000
-                    if track.duration_ms is not None
-                    else None
-                ),
-                thumbnail=FSInputFile(thumbnail_path) if thumbnail_path else None,
-                reply_parameters=ReplyParameters(message_id=photo.message_id),
+            audio = await self._with_retry(
+                lambda: self.bot.send_audio(
+                    chat_id=channel_id,
+                    audio=FSInputFile(audio_path),
+                    performer=track.artist or None,
+                    title=track.title or None,
+                    duration=(
+                        track.duration_ms // 1000
+                        if track.duration_ms is not None
+                        else None
+                    ),
+                    thumbnail=(
+                        FSInputFile(thumbnail_path) if thumbnail_path else None
+                    ),
+                    reply_parameters=ReplyParameters(message_id=photo.message_id),
+                )
             )
         except Exception as exc:
             await self._delete_photo_or_warn(channel_id, photo.message_id)
             raise SendError(f"send_audio failed: {exc}") from exc
         finally:
             _remove_temp_file(thumbnail_path)
+
+        if on_audio_sent is not None:
+            try:
+                await on_audio_sent(audio.message_id)
+            except Exception as exc:
+                # The audio is live but the intent was not persisted. Remove
+                # both visible messages before reporting the failure.
+                await self._delete_partial_post(
+                    channel_id, photo.message_id, audio.message_id
+                )
+                raise SendError(f"on_audio_sent failed: {exc}") from exc
 
         if raw_chat_id is not None and raw_message_id is not None:
             deleted = await self.delete_message(raw_chat_id, raw_message_id)
@@ -131,6 +166,54 @@ class TelegramSender:
             photo_message_id=photo.message_id,
             audio_message_id=audio.message_id,
             url=url,
+        )
+
+    async def _with_retry(self, action: Callable[[], Awaitable[T]]) -> T:
+        """Retry Telegram 429/5xx/network failures with bounded backoff.
+
+        ``retry_after`` is honored up to ``SEND_RETRY_CAP_S``. Other errors
+        (bad request, forbidden, ...) are not retried.
+        """
+        for attempt in range(1, SEND_MAX_ATTEMPTS + 1):
+            try:
+                return await action()
+            except TelegramRetryAfter as exc:
+                if attempt == SEND_MAX_ATTEMPTS:
+                    raise
+                delay = min(max(float(exc.retry_after), 0.0), SEND_RETRY_CAP_S)
+                logger.warning(
+                    "Telegram send 429 (attempt %s/%s): %s; retrying in %.0fs",
+                    attempt,
+                    SEND_MAX_ATTEMPTS,
+                    exc,
+                    delay,
+                )
+            except (TelegramNetworkError, TelegramServerError) as exc:
+                if attempt == SEND_MAX_ATTEMPTS:
+                    raise
+                delay = min(float(2 ** (attempt - 1)), SEND_RETRY_CAP_S)
+                logger.warning(
+                    "Telegram send failed (attempt %s/%s): %s; "
+                    "retrying in %.0fs",
+                    attempt,
+                    SEND_MAX_ATTEMPTS,
+                    exc,
+                    delay,
+                )
+            await _sleep(delay)
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _delete_partial_post(
+        self, channel_id: int, photo_message_id: int, audio_message_id: int
+    ) -> None:
+        """Remove both messages of a post whose intent could not be saved."""
+        if await self.delete_message(channel_id, audio_message_id):
+            await self._delete_photo_or_warn(channel_id, photo_message_id)
+            return
+        await self.notify_owner(
+            "Не удалось удалить аудио "
+            f"{audio_message_id} в канале {channel_id}; "
+            "удалите пост вручную."
         )
 
     async def delete_message(self, channel_id: int, message_id: int) -> bool:

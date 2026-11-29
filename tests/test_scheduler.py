@@ -14,7 +14,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from spotify_bot.config import Settings
 from spotify_bot.db import Database
-from spotify_bot.models import Job, ManualIngest, Post, utcnow_iso
+from spotify_bot.models import Job, ManualIngest, Post, Track, TrackSource, utcnow_iso
 from spotify_bot.queue import JobQueue
 from spotify_bot.scheduler import Scheduler
 from spotify_bot.telegram.health import HealthState, create_health_app
@@ -110,6 +110,7 @@ async def add_job(
     kind: str = "backfill",
     *,
     file_unique_id: str | None = None,
+    spotify_id: str | None = None,
     status: str = "pending",
     updated_at: str | None = None,
     available_at: str | None = None,
@@ -122,12 +123,35 @@ async def add_job(
             channel_id=CHANNEL_ID,
             kind=kind,  # type: ignore[arg-type]
             status=status,  # type: ignore[arg-type]
+            spotify_id=spotify_id,
             file_unique_id=file_unique_id or f"{kind}-{uuid4().hex[:8]}",
             order_key=order_key,
             raw_chat_id=raw_chat_id,
             raw_message_id=raw_message_id,
             updated_at=updated_at or utcnow_iso(),
             available_at=available_at,
+        )
+    )
+
+
+async def add_track_source(
+    db: Database, spotify_id: str, *, active: bool = True
+) -> None:
+    await db.upsert_track(
+        Track(
+            spotify_id=spotify_id,
+            title=f"Track {spotify_id}",
+            artist="Artist",
+        )
+    )
+    await db.upsert_source(
+        TrackSource(
+            spotify_id=spotify_id,
+            collection_type="liked",
+            collection_id="liked",
+            collection_name="Избранное",
+            position=1,
+            active=active,
         )
     )
 
@@ -341,9 +365,11 @@ async def test_cleanup_requeues_due_failed_and_missing_jobs(
     scheduler: Scheduler,
     clock: Any,
 ) -> None:
+    await add_track_source(db, "sp-due")
     due = await add_job(
         db,
         "steady",
+        spotify_id="sp-due",
         status="failed",
         available_at=iso_at(clock.now - 10),
     )
@@ -361,6 +387,65 @@ async def test_cleanup_requeues_due_failed_and_missing_jobs(
     assert (
         await db.scalar("SELECT status FROM jobs WHERE id=?", (future,)) == "missing"
     )
+
+
+@pytest.mark.asyncio
+async def test_cleanup_does_not_requeue_removed_scheduled_job(
+    db: Database,
+    scheduler: Scheduler,
+    clock: Any,
+) -> None:
+    await add_track_source(db, "sp-removed", active=False)
+    failed = await add_job(
+        db,
+        "steady",
+        spotify_id="sp-removed",
+        status="failed",
+        available_at=iso_at(clock.now - 10),
+    )
+    await add_track_source(db, "sp-removed-missing", active=False)
+    missing = await add_job(
+        db,
+        "backfill",
+        spotify_id="sp-removed-missing",
+        status="missing",
+        available_at=iso_at(clock.now - 10),
+    )
+    manual = await add_job(
+        db,
+        "manual",
+        status="failed",
+        available_at=iso_at(clock.now - 10),
+        raw_chat_id=CHANNEL_ID,
+        raw_message_id=7,
+    )
+
+    await scheduler.cleanup_tick()
+
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (failed,)) == "cancelled"
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (missing,)) == "cancelled"
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (manual,)) == "pending"
+
+
+@pytest.mark.asyncio
+async def test_backfill_batch_size_publishes_multiple_per_tick(
+    db: Database,
+    scheduler: Scheduler,
+    publish: FakePublish,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "backfill_batch_size", 3)
+    for index in range(4):
+        await add_job(db, "backfill", order_key=index)
+
+    await scheduler.publish_tick()
+
+    assert publish.kinds == ["backfill", "backfill", "backfill"]
+    assert await db.get_state(f"last_backfill_at:{CHANNEL_ID}") is not None
+    assert await db.scalar(
+        "SELECT COUNT(*) FROM jobs WHERE status='pending'"
+    ) == 1
 
 
 @pytest.mark.asyncio
@@ -382,6 +467,40 @@ async def test_cleanup_deletes_old_tmp_files_only(
 
     assert not old.exists()
     assert recent.exists()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_deletes_old_unreferenced_cards_only(
+    db: Database,
+    settings: Settings,
+    scheduler: Scheduler,
+    clock: Any,
+) -> None:
+    cards = settings.state_dir / "cards"
+    cards.mkdir(parents=True, exist_ok=True)
+    old_free = cards / "old-free.png"
+    old_referenced = cards / "old-referenced.png"
+    recent_free = cards / "recent-free.png"
+    for path in (old_free, old_referenced, recent_free):
+        path.write_bytes(b"card")
+    old_time = clock.now - 31 * 24 * 60 * 60
+    os.utime(old_free, (old_time, old_time))
+    os.utime(old_referenced, (old_time, old_time))
+    os.utime(recent_free, (clock.now - 60, clock.now - 60))
+    await db.insert_post(
+        Post(
+            channel_id=CHANNEL_ID,
+            post_key="file:old",
+            file_unique_id="old",
+            card_path=old_referenced,
+        )
+    )
+
+    await scheduler.cleanup_tick()
+
+    assert not old_free.exists()
+    assert old_referenced.exists()
+    assert recent_free.exists()
 
 
 @pytest.mark.asyncio
@@ -490,6 +609,33 @@ async def test_startup_recovery_resets_processing_and_cleans_orphans(
         await db.scalar("SELECT status FROM manual_ingest WHERE ingest_key='200:7'")
         == "failed"
     )
+
+
+@pytest.mark.asyncio
+async def test_startup_recovery_removes_photo_stage_sending_state(
+    db: Database,
+    scheduler: Scheduler,
+    fake_sender: Any,
+    clock: Any,
+) -> None:
+    job = await add_job(
+        db,
+        "steady",
+        status="processing",
+        updated_at=iso_at(clock.now - 60),
+    )
+    await db.set_state(
+        f"sending:{job}",
+        '{"stage": "photo", "channel_id": 200, "photo_message_id": 10}',
+    )
+    await db.set_state(f"orphan_photo:{job}", "200:10")
+
+    await scheduler.startup_recovery()
+
+    assert fake_sender.deleted == [(CHANNEL_ID, 10)]
+    assert await db.get_state(f"sending:{job}") is None
+    assert await db.get_state(f"orphan_photo:{job}") is None
+    assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job,)) == "pending"
 
 
 @pytest.mark.asyncio

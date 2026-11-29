@@ -28,6 +28,7 @@ class FakeSender:
 
     async def send_post(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         on_photo_sent = kwargs.get("on_photo_sent")
+        on_audio_sent = kwargs.get("on_audio_sent")
         raw_chat_id = kwargs.get("raw_chat_id")
         raw_message_id = kwargs.get("raw_message_id")
         self.calls.append("send_photo")
@@ -40,6 +41,8 @@ class FakeSender:
                 raise RuntimeError("send_audio failed") from None
             raise SendError("send_audio failed")
         self.calls.append("send_audio")
+        if on_audio_sent is not None:
+            await on_audio_sent(self.audio_message_id)
         if raw_chat_id is not None and raw_message_id is not None:
             self.deleted.append((raw_chat_id, raw_message_id))
             self.deleted_raw = True

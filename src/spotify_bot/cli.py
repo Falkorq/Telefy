@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -226,11 +227,7 @@ async def _auth(ctx: CliContext) -> None:
     code = _auth_code(raw, state)
     tokens = await exchange_code(ctx.settings, code, pkce.verifier, ctx.http)
     await ctx.auth.save_tokens(tokens)
-    try:
-        os.chmod(ctx.settings.db_path, 0o600)
-    except OSError:
-        # Windows and some mounted filesystems cannot express 0600.
-        pass
+    ctx.db.restrict_permissions()
     typer.echo("Spotify tokens saved. The refresh token survives restarts.")
     if not tokens.refresh_token:
         typer.echo(
@@ -680,10 +677,24 @@ async def _publish(
         queue=ctx.queue,
     )
     post = await service.publish_job(job)
+    await _mark_publish_cadence(ctx)
     typer.echo(
         f"Published {post.post_key} "
         f"(photo {post.photo_message_id}, audio {post.audio_message_id})"
     )
+
+
+async def _mark_publish_cadence(ctx: CliContext) -> None:
+    """Make the scheduler wait its normal interval after a CLI publish.
+
+    ``publish --once`` can run in a separate container while the scheduler is
+    live. Without this, the next publish tick sees no cadence state and posts
+    a second job immediately after the manual production check.
+    """
+    now = time.time()
+    channel_id = ctx.settings.active_channel_id
+    for name in ("last_backfill_at", "last_steady_at"):
+        await ctx.db.set_state(f"{name}:{channel_id}", now)
 
 
 async def _next_pending_job(ctx: CliContext) -> Job | None:

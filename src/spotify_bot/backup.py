@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -12,6 +13,15 @@ logger = logging.getLogger(__name__)
 BACKUP_PREFIX = "spotify-"
 BACKUP_SUFFIX = ".sqlite3"
 DEFAULT_KEEP = 7
+BACKUP_FILE_MODE = 0o600
+BACKUP_DIR_MODE = 0o700
+
+
+def _chmod_best_effort(path: Path, mode: int) -> None:
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
 
 
 def backup_database(
@@ -29,17 +39,23 @@ def backup_database(
         raise FileNotFoundError(f"database to back up does not exist: {db_path}")
 
     backup_dir.mkdir(parents=True, exist_ok=True)
+    _chmod_best_effort(backup_dir, BACKUP_DIR_MODE)
     target = backup_dir / f"{BACKUP_PREFIX}{datetime.now():%Y%m%d}{BACKUP_SUFFIX}"
 
-    source = sqlite3.connect(str(db_path))
+    previous_umask = os.umask(0o077)
     try:
-        destination = sqlite3.connect(str(target))
+        source = sqlite3.connect(str(db_path))
         try:
-            source.backup(destination)
+            destination = sqlite3.connect(str(target))
+            try:
+                source.backup(destination)
+            finally:
+                destination.close()
         finally:
-            destination.close()
+            source.close()
     finally:
-        source.close()
+        os.umask(previous_umask)
+    _chmod_best_effort(target, BACKUP_FILE_MODE)
 
     _prune(backup_dir, keep)
     return target

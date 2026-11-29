@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import shutil
 import sqlite3
@@ -30,6 +31,46 @@ Renderer = Callable[[CardData, Path, Path], Path]
 
 MANUAL_SOURCE_NAME = "Из канала"
 ORPHAN_KEY_PREFIX = "orphan_photo:"
+SENDING_KEY_PREFIX = "sending:"
+
+
+def sending_key(job_id: int) -> str:
+    """Durable state key for a job whose photo or audio is already live."""
+    return f"{SENDING_KEY_PREFIX}{job_id}"
+
+
+def post_from_sending_state(state: dict[str, Any]) -> Post:
+    """Rebuild the post recorded by a ``sending:<job>`` audio-stage intent."""
+    card_path = state.get("card_path")
+    return Post(
+        channel_id=int(state["channel_id"]),
+        post_key=str(state["post_key"]),
+        spotify_id=state.get("spotify_id") or None,
+        file_unique_id=state.get("file_unique_id") or None,
+        card_path=Path(card_path) if card_path else None,
+        photo_message_id=(
+            int(state["photo_message_id"])
+            if state.get("photo_message_id") is not None
+            else None
+        ),
+        audio_message_id=(
+            int(state["audio_message_id"])
+            if state.get("audio_message_id") is not None
+            else None
+        ),
+        posted_at=str(state.get("posted_at") or utcnow_iso()),
+    )
+
+
+def parse_sending_state(raw: Any) -> dict[str, Any] | None:
+    """Parse persisted sending JSON; ``None`` means it is unusable."""
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
 
 
 class PublishError(RuntimeError):
@@ -126,6 +167,10 @@ class PublishService:
         orphan_key = f"{ORPHAN_KEY_PREFIX}{job_id}"
         channel_id = job.channel_id
         try:
+            recovered = await self._recover_sending(job, orphan_key)
+            if recovered is not None:
+                return recovered
+
             existing = await self._find_existing_post(job)
             if existing is not None:
                 logger.info(
@@ -171,20 +216,27 @@ class PublishService:
                     )
                 )
 
+            # A manual drop always shows «Из канала» and the channel-wide post
+            # number, even when the same track is also in liked/playlists.
+            is_manual = job.kind == "manual" or job.raw_message_id is not None
             source = (
                 await self.db.get_primary_source(track.spotify_id)
-                if track.spotify_id
+                if track.spotify_id and not is_manual
                 else None
             )
             post_position = (
                 source.position
-                if source is not None and source.position
+                if not is_manual and source is not None and source.position
                 else await self.db.count_posts(channel_id) + 1
             )
             source_name = (
-                source.collection_name
-                if source is not None and source.collection_name
-                else MANUAL_SOURCE_NAME
+                MANUAL_SOURCE_NAME
+                if is_manual
+                else (
+                    source.collection_name
+                    if source is not None and source.collection_name
+                    else MANUAL_SOURCE_NAME
+                )
             )
             cover = await fetch_cover(
                 track, self.http, self.settings.state_dir / "cache" / "covers"
@@ -201,7 +253,7 @@ class PublishService:
                 ),
                 explicit=track.explicit,
                 cover_path=cover,
-                source_icon=_source_icon(source),
+                source_icon="download" if is_manual else _source_icon(source),
                 source_name=source_name,
                 track_position=post_position,
                 track_number=track.track_number,
@@ -219,10 +271,40 @@ class PublishService:
                 self.renderer(card_data, self.settings.fonts_dir, card_path)
             )
 
-            async def mark_orphan(message_id: int) -> None:
+            # Persist what Telegram already accepted after every send. A crash
+            # between sendAudio and the posts insert can then be finalized at
+            # startup without deleting the photo or sending either media again.
+            sending: dict[str, Any] = {
+                "job_id": job_id,
+                "channel_id": channel_id,
+                "post_key": post_key,
+                "spotify_id": track.spotify_id or None,
+                "file_unique_id": job.file_unique_id,
+                "card_path": str(card_path),
+                "raw_chat_id": job.raw_chat_id,
+                "raw_message_id": job.raw_message_id,
+                "photo_message_id": None,
+                "audio_message_id": None,
+            }
+
+            async def mark_photo(message_id: int) -> None:
+                sending.update(
+                    {"stage": "photo", "photo_message_id": message_id}
+                )
+                await self._write_sending(job_id, sending)
                 await self.db.set_state(
                     orphan_key, f"{channel_id}:{message_id}"
                 )
+
+            async def mark_audio(message_id: int) -> None:
+                sending.update(
+                    {
+                        "stage": "audio",
+                        "audio_message_id": message_id,
+                        "posted_at": utcnow_iso(),
+                    }
+                )
+                await self._write_sending(job_id, sending)
 
             link = await self.sender.send_post(
                 channel_id,
@@ -232,7 +314,8 @@ class PublishService:
                 track,
                 raw_chat_id=job.raw_chat_id,
                 raw_message_id=job.raw_message_id,
-                on_photo_sent=mark_orphan,
+                on_photo_sent=mark_photo,
+                on_audio_sent=mark_audio,
             )
             post = Post(
                 channel_id=channel_id,
@@ -252,28 +335,211 @@ class PublishService:
         except Exception as exc:
             logger.exception("publish job %s failed", job_id)
             try:
-                await self._delete_orphan(orphan_key)
+                intent = await self._read_sending(job_id)
             except Exception:
                 logger.warning(
-                    "could not clear orphan state for job %s",
+                    "could not read sending state for job %s",
+                    job_id,
+                    exc_info=True,
+                )
+                intent = None
+            if intent is not None and intent.get("stage") == "audio":
+                # The audio is already live. Finalize the post instead of
+                # retrying the send, which is what used to orphan audio.
+                try:
+                    recovered_post = await self._finalize_sending_audio(
+                        job, intent, orphan_key
+                    )
+                except Exception:
+                    logger.exception(
+                        "could not finalize audio-sent job %s; keeping intent",
+                        job_id,
+                    )
+                    await self._record_failure(
+                        job, exc, status="failed", mark_manual_failed=False
+                    )
+                    raise
+                await self._after_recovery(job, recovered_post)
+                return recovered_post
+
+            try:
+                if await self._delete_orphan(orphan_key):
+                    await self._delete_sending(job_id)
+            except Exception:
+                logger.warning(
+                    "could not clear partial-send state for job %s",
                     job_id,
                     exc_info=True,
                 )
             status: JobStatus = (
                 exc.status if isinstance(exc, PublishError) else "failed"
             )
-            try:
-                await self.queue.fail(job_id, str(exc), status=status)
-            except Exception:
-                logger.warning(
-                    "could not mark job %s as failed", job_id, exc_info=True
+            await self._record_failure(job, exc, status=status)
+            raise
+
+
+    async def _write_sending(
+        self, job_id: int, state: dict[str, Any]
+    ) -> None:
+        await self.db.set_state(
+            sending_key(job_id), json.dumps(state, ensure_ascii=False)
+        )
+
+    async def _read_sending(self, job_id: int) -> dict[str, Any] | None:
+        raw = await self.db.get_state(sending_key(job_id))
+        if raw is None:
+            return None
+        state = parse_sending_state(raw)
+        if state is None:
+            logger.warning("malformed sending state for job %s: %r", job_id, raw)
+            await self._delete_sending(job_id)
+        return state
+
+    async def _delete_sending(self, job_id: int) -> None:
+        await self.db.execute(
+            "DELETE FROM runtime_state WHERE key=?", (sending_key(job_id),)
+        )
+
+    async def _clear_sending_state(
+        self, job_id: int, orphan_key: str
+    ) -> None:
+        async with self.db.transaction():
+            await self.db.execute(
+                "DELETE FROM runtime_state WHERE key IN (?, ?)",
+                (sending_key(job_id), orphan_key),
+            )
+
+    async def _recover_sending(
+        self, job: Job, orphan_key: str
+    ) -> Post | None:
+        """Recover an interrupted send before doing any new Telegram work.
+
+        ``audio`` is already live: record the post and finish. ``photo`` is
+        only half a post: remove it (or refuse to continue while it exists)
+        and publish from scratch.
+        """
+        if job.id is None:
+            return None
+        state = await self._read_sending(job.id)
+        if state is None:
+            return None
+
+        stage = state.get("stage")
+        if stage == "audio":
+            logger.warning(
+                "job %s has live audio from an interrupted send; finalizing",
+                job.id,
+            )
+            post = await self._finalize_sending_audio(job, state, orphan_key)
+            await self._after_recovery(job, post)
+            return post
+
+        if stage == "photo":
+            channel_id = state.get("channel_id")
+            photo_id = state.get("photo_message_id")
+            if channel_id is not None and photo_id is not None:
+                deleted = await self.sender.delete_message(
+                    int(channel_id), int(photo_id)
                 )
-            await self._set_manual_status(job, "failed")
+                if deleted is False:
+                    await self._notify_delete_failure(
+                        int(channel_id), int(photo_id)
+                    )
+                    raise PublishError(
+                        "cannot clear the incomplete photo "
+                        f"{photo_id} in channel {channel_id}"
+                    )
+            logger.info("removed the incomplete photo of job %s", job.id)
+        await self._clear_sending_state(job.id, orphan_key)
+        return None
+
+    async def _finalize_sending_audio(
+        self, job: Job, state: dict[str, Any], orphan_key: str
+    ) -> Post:
+        if job.id is None:
+            raise PublishError("cannot finalize a job without an id")
+        post = post_from_sending_state(state)
+        return await self._complete_job(job.id, post, orphan_key)
+
+    async def _after_recovery(self, job: Job, post: Post) -> None:
+        """Best-effort bookkeeping for a post recovered from sending state."""
+        try:
+            await self.db.set_state("last_publish", post.posted_at)
+        except Exception:
+            logger.warning("could not record last_publish", exc_info=True)
+        await self._set_manual_status(job, "posted")
+        await self._delete_raw(job)
+        url = ""
+        try:
+            if post.photo_message_id is not None:
+                url = await self.sender.post_url(
+                    post.channel_id, post.photo_message_id
+                )
+        except Exception:
+            logger.warning("could not build a recovery post link", exc_info=True)
+        try:
+            await self.sender.notify_owner(
+                f"✅ Пост восстановлен после сбоя\n{url}".rstrip()
+            )
+        except Exception:
+            logger.warning("could not notify owner", exc_info=True)
+
+    async def _delete_raw(self, job: Job) -> None:
+        if job.raw_chat_id is None or job.raw_message_id is None:
+            return
+        try:
+            deleted = await self.sender.delete_message(
+                job.raw_chat_id, job.raw_message_id
+            )
+        except Exception:
+            logger.warning(
+                "could not delete the raw message %s",
+                job.raw_message_id,
+                exc_info=True,
+            )
+            deleted = False
+        if deleted is False:
             try:
-                await self.sender.notify_owner(f"❌ Ошибка публикации: {exc}")
+                await self.sender.notify_owner(
+                    "Пост восстановлен, но исходное сообщение "
+                    f"{job.raw_message_id} в чате {job.raw_chat_id} "
+                    "удалить не удалось."
+                )
             except Exception:
                 logger.warning("could not notify owner", exc_info=True)
-            raise
+
+    async def _notify_delete_failure(
+        self, channel_id: int, message_id: int
+    ) -> None:
+        try:
+            await self.sender.notify_owner(
+                f"Не удалось удалить фото {message_id} в канале "
+                f"{channel_id}; удалите его вручную."
+            )
+        except Exception:
+            logger.warning("could not notify owner", exc_info=True)
+
+    async def _record_failure(
+        self,
+        job: Job,
+        exc: BaseException,
+        *,
+        status: JobStatus,
+        mark_manual_failed: bool = True,
+    ) -> None:
+        if job.id is not None:
+            try:
+                await self.queue.fail(job.id, str(exc), status=status)
+            except Exception:
+                logger.warning(
+                    "could not mark job %s as failed", job.id, exc_info=True
+                )
+        if mark_manual_failed:
+            await self._set_manual_status(job, "failed")
+        try:
+            await self.sender.notify_owner(f"❌ Ошибка публикации: {exc}")
+        except Exception:
+            logger.warning("could not notify owner", exc_info=True)
 
     async def _find_existing_post(self, job: Job) -> Post | None:
         if not job.spotify_id and not job.file_unique_id:
@@ -297,8 +563,23 @@ class PublishService:
                 )
         except Exception:
             logger.warning("could not build a duplicate post link", exc_info=True)
+        text = f"✅ Уже опубликовано\n{url}".rstrip()
+        if job.raw_chat_id is not None and job.raw_message_id is not None:
+            try:
+                deleted = await self.sender.delete_message(
+                    job.raw_chat_id, job.raw_message_id
+                )
+            except Exception:
+                logger.warning(
+                    "could not delete the duplicate raw message %s",
+                    job.raw_message_id,
+                    exc_info=True,
+                )
+                deleted = False
+            if deleted is False:
+                text += ". Исходное сообщение удалить не удалось."
         try:
-            await self.sender.notify_owner(f"✅ Уже опубликовано\n{url}".rstrip())
+            await self.sender.notify_owner(text)
         except Exception:
             logger.warning("could not notify owner", exc_info=True)
 
@@ -308,10 +589,11 @@ class PublishService:
         try:
             async with self.db.transaction():
                 await self.queue.complete(job_id, post)
-                # Same transaction: a crash cannot leave a stale orphan key
-                # that cleanup would mistake for a partial post.
+                # Same transaction: a crash cannot leave a stale marker that
+                # cleanup would mistake for a partial post.
                 await self.db.execute(
-                    "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+                    "DELETE FROM runtime_state WHERE key IN (?, ?)",
+                    (orphan_key, sending_key(job_id)),
                 )
             return post
         except sqlite3.IntegrityError:
@@ -340,7 +622,8 @@ class PublishService:
                 (utcnow_iso(), job_id),
             )
             await self.db.execute(
-                "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
+                "DELETE FROM runtime_state WHERE key IN (?, ?)",
+                (orphan_key, sending_key(job_id)),
             )
 
     async def _after_publish(
@@ -456,10 +739,11 @@ class PublishService:
             shutil.move(str(transcoded), str(target))
         return target
 
-    async def _delete_orphan(self, orphan_key: str) -> None:
+    async def _delete_orphan(self, orphan_key: str) -> bool:
+        """Delete a partially posted photo; ``False`` means the marker stays."""
         raw = await self.db.get_state(orphan_key)
         if raw is None:
-            return
+            return True
         try:
             channel_value, message_value = str(raw).split(":", 1)
             channel_id = int(channel_value)
@@ -469,7 +753,7 @@ class PublishService:
             await self.db.execute(
                 "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
             )
-            return
+            return True
         try:
             deleted = await self.sender.delete_message(channel_id, message_id)
         except Exception:
@@ -479,24 +763,19 @@ class PublishService:
                 raw,
                 exc_info=True,
             )
-            return
+            return False
         if deleted is False:
             logger.warning(
                 "Telegram refused to delete orphan photo %s in %s; keeping state",
                 message_id,
                 channel_id,
             )
-            try:
-                await self.sender.notify_owner(
-                    f"Не удалось удалить фото {message_id} в канале "
-                    f"{channel_id}; удалите его вручную."
-                )
-            except Exception:
-                logger.warning("could not notify owner", exc_info=True)
-            return
+            await self._notify_delete_failure(channel_id, message_id)
+            return False
         await self.db.execute(
             "DELETE FROM runtime_state WHERE key=?", (orphan_key,)
         )
+        return True
 
     async def _set_manual_status(self, job: Job, status: str) -> None:
         if job.raw_message_id is None:

@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 import pytest
+from aiogram.exceptions import TelegramRetryAfter, TelegramServerError
 from aiogram.types import FSInputFile
 from PIL import Image
 
@@ -39,9 +40,15 @@ class SenderFakeBot:
         self.thumbnail_size: tuple[int, int] | None = None
         self.thumbnail_format: str | None = None
         self.thumbnail_bytes = 0
+        self.retry_errors: dict[str, list[Exception]] = {
+            "send_photo": [],
+            "send_audio": [],
+        }
 
     async def send_photo(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append("send_photo")
+        if self.retry_errors["send_photo"]:
+            raise self.retry_errors["send_photo"].pop(0)
         if self.fail_on == "send_photo":
             raise RuntimeError("photo failed")
         self.sent.append(("send_photo", kwargs))
@@ -49,6 +56,8 @@ class SenderFakeBot:
 
     async def send_audio(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append("send_audio")
+        if self.retry_errors["send_audio"]:
+            raise self.retry_errors["send_audio"].pop(0)
         thumbnail = kwargs.get("thumbnail")
         if isinstance(thumbnail, FSInputFile):
             thumb_path = Path(thumbnail.path)
@@ -389,6 +398,122 @@ async def test_photo_callback_failure_with_delete_failure_warns_owner(
     _, text = fake_bot.dms[0]
     assert str(CHANNEL_ID) in text
     assert "10" in text
+
+
+@pytest.mark.asyncio
+async def test_audio_callback_runs_after_audio_and_receives_id(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+) -> None:
+    seen: list[int] = []
+
+    async def on_audio_sent(message_id: int) -> None:
+        seen.append(message_id)
+        fake_bot.calls.append("on_audio_sent")
+
+    await sender.send_post(
+        CHANNEL_ID,
+        card,
+        audio,
+        cover,
+        manual_track,
+        on_audio_sent=on_audio_sent,
+    )
+
+    assert seen == [11]
+    assert fake_bot.calls == ["send_photo", "send_audio", "on_audio_sent"]
+
+
+@pytest.mark.asyncio
+async def test_audio_callback_failure_removes_audio_and_photo(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+) -> None:
+    async def on_audio_sent(message_id: int) -> None:
+        raise RuntimeError("db write failed")
+
+    with pytest.raises(SendError):
+        await sender.send_post(
+            CHANNEL_ID,
+            card,
+            audio,
+            cover,
+            manual_track,
+            raw_chat_id=CHANNEL_ID,
+            raw_message_id=5,
+            on_audio_sent=on_audio_sent,
+        )
+
+    assert fake_bot.deleted == [(CHANNEL_ID, 11), (CHANNEL_ID, 10)]
+    assert (CHANNEL_ID, 5) not in fake_bot.deleted
+
+
+@pytest.mark.asyncio
+async def test_retry_after_is_honored_and_capped(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("spotify_bot.telegram.sender._sleep", fake_sleep)
+    fake_bot.retry_errors["send_audio"].append(
+        TelegramRetryAfter(
+            SimpleNamespace(__api_method__="sendAudio"), "Too Many Requests", 120
+        )
+    )
+
+    result = await sender.send_post(CHANNEL_ID, card, audio, cover, manual_track)
+
+    assert result.audio_message_id == 11
+    assert fake_bot.calls == ["send_photo", "send_audio", "send_audio"]
+    assert sleeps == [60]
+
+
+@pytest.mark.asyncio
+async def test_server_errors_exhaust_bounded_retries(
+    fake_bot: SenderFakeBot,
+    sender: TelegramSender,
+    card: Path,
+    audio: Path,
+    cover: Path,
+    manual_track: Track,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("spotify_bot.telegram.sender._sleep", fake_sleep)
+    fake_bot.retry_errors["send_photo"] = [
+        TelegramServerError(
+            SimpleNamespace(__api_method__="sendPhoto"), "Bad Gateway"
+        )
+        for _ in range(5)
+    ]
+
+    with pytest.raises(SendError):
+        await sender.send_post(CHANNEL_ID, card, audio, cover, manual_track)
+
+    assert fake_bot.calls == ["send_photo"] * 5
+    assert sleeps == [1.0, 2.0, 4.0, 8.0]
+    assert fake_bot.deleted == []
 
 
 @pytest.mark.asyncio
