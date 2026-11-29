@@ -308,7 +308,9 @@ def _draw_text(draw: ImageDraw.ImageDraw, data: CardData) -> float:
     artist_text = " · ".join(parts)
     artist_font, fitted_artist = fit_line(draw, artist_text, TEXT_MAX_W, ARTIST_SIZES)
     draw.text((px(TEXT_X), px(artist_y)), fitted_artist, font=artist_font, fill=SECONDARY)
-    return artist_y + 48
+    # ``artist_y`` is the top of the text box; the chip row follows the
+    # visual bottom of the line plus the designed gap.
+    return artist_y + artist_font.size + 48
 
 
 def _chip_width(draw: ImageDraw.ImageDraw, label: str, font: ImageFont.FreeTypeFont) -> float:
