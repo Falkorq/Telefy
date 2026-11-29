@@ -210,11 +210,12 @@ async def check_channel_access(
     except Exception as exc:  # noqa: BLE001 - startup diagnostics must not crash
         return f"getChatMember failed: {exc}"
 
-    status = str(member.status)
+    status = member.status
     if status == ChatMemberStatus.CREATOR:
         return None
     if status != ChatMemberStatus.ADMINISTRATOR:
-        return f"bot is {status}, not an administrator"
+        status_value = getattr(status, "value", status)
+        return f"bot is {status_value}, not an administrator"
 
     missing: list[str] = []
     if getattr(member, "can_post_messages", None) is False:
@@ -371,6 +372,10 @@ async def _run_bot(settings: Settings) -> None:
         # explicitly before the first poll/publish; the APScheduler one-shot is
         # only a backstop, not the ordering guarantee.
         await scheduler.startup_recovery()
+        scheduler.start()
+        # Start /healthz before the first poll: a large Spotify library can make
+        # that poll slow, and the compose healthcheck must see a live process.
+        health_runner = await start_health_server(runtime.health)
         await scheduler.poll_tick()
         if runtime.health.last_error is not None:
             await sender.notify_owner(
@@ -378,8 +383,6 @@ async def _run_bot(settings: Settings) -> None:
                 f"{runtime.health.last_error}"
             )
 
-        scheduler.start()
-        health_runner = await start_health_server(runtime.health)
         await _drop_webhook(bot)
         logger.info(
             "bot is polling; active channel %s, local Bot API %s",

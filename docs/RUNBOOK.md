@@ -54,11 +54,21 @@ echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 
 - По умолчанию: `AUDIO_PROVIDER_ORDER=local,streamrip,ytdlp`. Если провайдер
   не настроен, он просто пропускается, цепочка идёт дальше.
-- **Tidal/Qobuz/Deezer** (streamrip): заполнить `TIDAL_USERNAME`/`TIDAL_PASSWORD`,
-  `QOBUZ_EMAIL`/`QOBUZ_PASSWORD` или `DEEZER_ARL`, затем положить конфиг
-  streamrip в `STATE/streamrip.toml` и указать
-  `STREAMRIP_CONFIG=/data/state/streamrip.toml`. Без файла конфига
-  `streamrip` пропускается, даже если креды заполнены.
+- **Tidal/Qobuz/Deezer** (streamrip): бот читает только готовый конфиг
+  `STREAMRIP_CONFIG`. Переменные `TIDAL_*`/`QOBUZ_*`/`DEEZER_*` **не
+  поддерживаются**. Подготовить `streamrip.toml` для streamrip 2.1.0
+  (проще всего на машине, где streamrip уже настроен: `rip` запросит login
+  при первом Tidal/Qobuz URL; Deezer ARL и Qobuz-креды лежат в секциях
+  `[deezer]`/`[qobuz]` конфига). Положить файл в `STATE/streamrip.toml`,
+  выставить `chmod 600`, указать
+  `STREAMRIP_CONFIG=/data/state/streamrip.toml`. Без конфига streamrip
+  пропускается, цепочка идёт в yt-dlp. Пример запуска login внутри образа:
+
+  ```bash
+  docker compose run --rm --no-deps -it --entrypoint rip bot \
+    --config-path /data/state/streamrip.toml \
+    -f /data/state/tmp url <tidal-or-qobuz-url>
+  ```
 - **yt-dlp cookies** (нужны на datacenter IP): положить `cookies.txt` в
   `STATE/` и указать `YTDLP_COOKIES_FILE=/data/state/cookies.txt`.
 - `ODESLI_ENABLED=false` отключает и кросс-ссылки в caption, и поиск
@@ -76,6 +86,7 @@ chmod 600 .env
 
 mkdir -p INBOX STATE STATE/telegram-bot-api
 sudo chown -R 1000:1000 INBOX STATE   # uid контейнерного пользователя app
+sudo chown -R 101:101 STATE/telegram-bot-api  # uid/gid локального Bot API
 ```
 
 Проверить, что `FONTS/` на месте. Каталог монтируется в контейнер
@@ -158,6 +169,11 @@ docker inspect --format '{{.State.Health.Status}}' "$(docker compose ps -q bot)"
 docker compose logs -f telegram-bot-api
 ```
 
+Локальный Bot API — образ `aiogram/telegram-bot-api`; он работает от uid/gid
+101 и пишет в `STATE/telegram-bot-api` (владелец 101:101, см. раздел 2).
+Healthcheck у сервиса нет: `depends_on` ждёт только `service_started`, а бот
+повторяет запросы, пока сервер поднимается.
+
 ## 4. Тест-канал: ручная приёмка
 
 1. **MP3.** Кинуть mp3 в тестовый канал. Ожидаемо: фото + аудио, сырой пост
@@ -172,6 +188,9 @@ docker compose logs -f telegram-bot-api
    поста нет, сырой пост удалён.
 6. **Рестарт.** `docker compose restart bot`; дублей нет, очередь продолжается.
 7. **Backfill/steady.** Один scheduled-пост без вмешательства.
+
+Документ с non-audio MIME/расширением (PDF и т.п.) игнорируется, даже если
+в caption есть Spotify-ссылка; ссылку отправляйте отдельным текстовым постом.
 
 Если тест-канал прошёл — переходить к проду.
 
@@ -294,11 +313,22 @@ USE_LOCAL_BOT_API=true
 docker compose up -d --force-recreate bot
 ```
 
-При возврате с локального API на публичный `logOut` не нужен: достаточно
-остановить `telegram-bot-api` и запустить бота с `USE_LOCAL_BOT_API=false`.
-`logOut` по инструкции 3.1 нужен только при переходе с облачного API на
-локальный. Если после возврата облако отвечает `Unauthorized`/не отдаёт
-updates, подождать 10 минут после последнего `logOut`.
+При возврате с локального API на публичный сначала выйти из локального
+сервера, чтобы облачный API снова принимал бота:
+
+```bash
+docker compose exec bot sh -c \
+  'curl -fsS "http://telegram-bot-api:8081/bot${TG_BOT_TOKEN}/logOut"'
+docker compose stop telegram-bot-api
+
+# .env: USE_LOCAL_BOT_API=false
+docker compose -f docker-compose.yml -f compose.public-api.yml \
+  up -d --no-deps bot
+```
+
+10-минутный lockout после `logOut` относится только к переходу
+облако → локальный API (раздел 3.1); при возврате на публичный API он не
+нужен.
 
 ## 9. Диагностика
 
@@ -330,7 +360,8 @@ docker compose config | grep -A3 telegram-bot-api
 
 - Пустые `TELEGRAM_API_ID`/`TELEGRAM_API_HASH`.
 - Занят порт 8081 внутри сети (маловероятно).
-- Нет прав на `STATE/telegram-bot-api` (uid 1000).
+- Нет прав на `STATE/telegram-bot-api` (нужен владелец 101:101; образ
+  работает от uid/gid 101).
 
 ### `file is too big` / ручной FLAC не скачивается
 

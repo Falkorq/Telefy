@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
+import tomllib
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,7 +14,7 @@ from typing import Any
 
 import httpx
 import pytest
-from aiogram.enums import ChatType
+from aiogram.enums import ChatMemberStatus, ChatType
 from aiogram.types import Audio, Chat, Document, Message, User
 from pydantic import SecretStr
 
@@ -319,6 +320,43 @@ async def test_provider_chain_can_include_streamrip(settings: Settings) -> None:
     assert isinstance(chain[0], StreamripProvider)
 
 
+async def test_provider_chain_streamrip_without_config_is_inert(
+    settings: Settings, track: Any
+) -> None:
+    configured = settings.model_copy(update={"audio_provider_order": "streamrip"})
+    database = Database(configured.db_path)
+
+    async with httpx.AsyncClient() as http:
+        chain = build_provider_chain(configured, database, http)
+
+    assert len(chain) == 1
+    provider = chain[0]
+    assert isinstance(provider, StreamripProvider)
+    assert provider.config_path is None
+    assert await provider.acquire(track) is None
+
+
+async def test_provider_chain_streamrip_uses_configured_path(
+    settings: Settings,
+) -> None:
+    config = settings.state_dir / "streamrip.toml"
+    config.write_text("", encoding="utf-8")
+    configured = settings.model_copy(
+        update={
+            "audio_provider_order": "streamrip",
+            "streamrip_config": config,
+        }
+    )
+    database = Database(configured.db_path)
+
+    async with httpx.AsyncClient() as http:
+        chain = build_provider_chain(configured, database, http)
+
+    assert len(chain) == 1
+    assert isinstance(chain[0], StreamripProvider)
+    assert chain[0].config_path == config
+
+
 async def test_urls_for_track_returns_real_tidal_qobuz_deezer(
     settings: Settings, track: Any
 ) -> None:
@@ -543,9 +581,9 @@ async def test_run_bot_recovers_before_first_poll(
         "db.migrate",
         "startup_checks",
         "startup_recovery",
-        "poll_tick",
         "scheduler.start",
         "health.start",
+        "poll_tick",
         "drop_webhook",
         "polling",
         "scheduler.shutdown",
@@ -554,6 +592,24 @@ async def test_run_bot_recovers_before_first_poll(
         "http.close",
         "db.close",
     ]
+
+
+async def test_channel_creator_enum_status_has_access() -> None:
+    bot = FakeAccessBot(SimpleNamespace(status=ChatMemberStatus.CREATOR))
+
+    assert await check_channel_access(bot, 200, BOT_ID) is None
+
+
+async def test_channel_administrator_enum_status_has_access() -> None:
+    bot = FakeAccessBot(
+        SimpleNamespace(
+            status=ChatMemberStatus.ADMINISTRATOR,
+            can_post_messages=True,
+            can_delete_messages=True,
+        )
+    )
+
+    assert await check_channel_access(bot, 200, BOT_ID) is None
 
 
 async def test_channel_creator_has_access() -> None:
@@ -617,6 +673,30 @@ def test_dockerfile_is_non_root_and_has_audio_tools() -> None:
     assert "USER app" in text
     assert "FONTS" in text
     assert 'CMD ["run"]' in text
+    assert "yt-dlp==" in text
+    assert "ARG TARGETARCH=amd64" not in text
+
+
+def test_audio_extra_excludes_streamrip() -> None:
+    with (REPO_ROOT / "pyproject.toml").open("rb") as handle:
+        data = tomllib.load(handle)
+
+    audio = data["project"]["optional-dependencies"]["audio"]
+    assert audio == ["yt-dlp"]
+
+
+def test_env_example_uses_streamrip_config_not_credentials() -> None:
+    text = (REPO_ROOT / ".env.example").read_text(encoding="utf-8")
+
+    assert "STREAMRIP_CONFIG=" in text
+    for unsupported in (
+        "TIDAL_USERNAME",
+        "TIDAL_PASSWORD",
+        "QOBUZ_EMAIL",
+        "QOBUZ_PASSWORD",
+        "DEEZER_ARL",
+    ):
+        assert unsupported not in text
 
 
 def test_compose_declares_bot_and_local_bot_api() -> None:
@@ -624,11 +704,25 @@ def test_compose_declares_bot_and_local_bot_api() -> None:
 
     assert "bot:" in text
     assert "telegram-bot-api:" in text
-    assert "--local" in text
-    assert "--http-port=8081" in text
+    assert "image: aiogram/telegram-bot-api:latest" in text
+    assert "tdlib/telegram-bot-api" not in text
+    assert "TELEGRAM_LOCAL" in text
+    assert "TELEGRAM_API_ID" in text
+    assert "TELEGRAM_API_HASH" in text
     assert "restart: unless-stopped" in text
     assert "/healthz" in text
     assert "./STATE/telegram-bot-api:/var/lib/telegram-bot-api" in text
+    assert "./STATE/telegram-bot-api:/var/lib/telegram-bot-api:ro" in text
+
+
+def test_runbook_documents_local_api_uid_and_local_logout() -> None:
+    text = (REPO_ROOT / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
+
+    assert "chown -R 101:101 STATE/telegram-bot-api" in text
+    assert "telegram-bot-api:8081/bot${TG_BOT_TOKEN}/logOut" in text
+    assert "STREAMRIP_CONFIG" in text
+    assert "TIDAL_USERNAME" not in text
+    assert "non-audio" in text.lower()
 
 
 def test_public_api_override_disables_local_mode() -> None:

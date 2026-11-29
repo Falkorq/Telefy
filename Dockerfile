@@ -3,7 +3,8 @@ FROM python:3.12-slim
 
 # Deno is the JavaScript runtime yt-dlp needs for YouTube.
 ARG DENO_VERSION=2.9.8
-ARG TARGETARCH=amd64
+ARG YTDLP_VERSION=2026.11.23
+ARG TARGETARCH
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -41,7 +42,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir . yt-dlp
+RUN pip install --no-cache-dir . "yt-dlp==${YTDLP_VERSION}"
 
 # streamrip pins Pillow<11, which conflicts with the card renderer's
 # Pillow>=11. Keep the optional provider in its own venv; the bot calls the

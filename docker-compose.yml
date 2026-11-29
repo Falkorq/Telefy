@@ -31,13 +31,13 @@ services:
       start_period: 60s
 
   telegram-bot-api:
-    image: tdlib/telegram-bot-api:latest
-    command:
-      - --local
-      - --api-id=${TELEGRAM_API_ID:-}
-      - --api-hash=${TELEGRAM_API_HASH:-}
-      - --http-port=8081
-      - --dir=/var/lib/telegram-bot-api
+    # aiogram's local Bot API image. It runs as uid/gid 101 and reads
+    # TELEGRAM_API_ID/TELEGRAM_API_HASH/TELEGRAM_LOCAL from the environment.
+    image: aiogram/telegram-bot-api:latest
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID:-}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH:-}
+      TELEGRAM_LOCAL: "1"
     volumes:
       - ./STATE/telegram-bot-api:/var/lib/telegram-bot-api
     restart: unless-stopped
