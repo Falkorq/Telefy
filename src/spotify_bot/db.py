@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Collection, Sequence
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -151,6 +153,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_posts_channel_file_unique
 
 MIGRATIONS: tuple[str, ...] = (MIGRATION_1,)
 
+# Identity of one Spotify collection entry: (spotify_id, collection_type, collection_id).
+SourceKey = tuple[str, str, str | None]
+
 
 class Database:
     """Async SQLite wrapper with a small typed domain API."""
@@ -158,6 +163,8 @@ class Database:
     def __init__(self, path: Path) -> None:
         self.path = Path(path)
         self._conn: aiosqlite.Connection | None = None
+        self._write_lock = asyncio.Lock()
+        self._tx_owner: asyncio.Task[Any] | None = None
 
     @property
     def connection(self) -> aiosqlite.Connection:
@@ -193,15 +200,53 @@ class Database:
         await self._conn.close()
         self._conn = None
 
+    def _inside_transaction(self) -> bool:
+        task = asyncio.current_task()
+        return task is not None and self._tx_owner is task
+
     async def execute(self, sql: str, params: Sequence[Any] = ()) -> None:
         conn = self.connection
-        try:
+        if self._inside_transaction():
             async with conn.execute(sql, self._params(params)):
                 pass
-            await conn.commit()
-        except Exception:
-            await conn.rollback()
-            raise
+            return
+        async with self._write_lock:
+            try:
+                async with conn.execute(sql, self._params(params)):
+                    pass
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+
+    @asynccontextmanager
+    async def transaction(self) -> AsyncIterator[None]:
+        """Run a group of statements under ``BEGIN IMMEDIATE``.
+
+        ``execute`` joins an open transaction instead of committing each
+        statement, so callers can combine writes atomically. Writes and
+        transactions are serialized in-process on the shared connection; the
+        transaction-owning task may call ``execute`` re-entrantly.
+        """
+        if self._inside_transaction():
+            yield
+            return
+        conn = self.connection
+        async with self._write_lock:
+            if conn.in_transaction:
+                raise RuntimeError("a database transaction is already active")
+            self._tx_owner = asyncio.current_task()
+            try:
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    yield
+                except BaseException:
+                    await conn.rollback()
+                    raise
+                else:
+                    await conn.commit()
+            finally:
+                self._tx_owner = None
 
     async def fetch_all(
         self, sql: str, params: Sequence[Any] = ()
@@ -226,6 +271,25 @@ class Database:
     def _params(params: Sequence[Any]) -> tuple[Any, ...]:
         """Make ``Path`` values bindable by SQLite."""
         return tuple(str(value) if isinstance(value, Path) else value for value in params)
+
+    async def _execute_returning(
+        self, sql: str, params: Sequence[Any]
+    ) -> dict[str, Any] | None:
+        """Run one ``RETURNING`` statement inside or outside a transaction."""
+        conn = self.connection
+        if self._inside_transaction():
+            async with conn.execute(sql, self._params(params)) as cursor:
+                row = await cursor.fetchone()
+            return dict(row) if row is not None else None
+        async with self._write_lock:
+            try:
+                async with conn.execute(sql, self._params(params)) as cursor:
+                    row = await cursor.fetchone()
+                await conn.commit()
+            except Exception:
+                await conn.rollback()
+                raise
+        return dict(row) if row is not None else None
 
     async def migrate(self) -> None:
         conn = self.connection
@@ -367,6 +431,292 @@ class Database:
             (),
         )
         return [self._track_from_row(row) for row in rows]
+
+    async def deactivate_missing_sources(
+        self, channel_id: int, seen: Collection[SourceKey]
+    ) -> int:
+        """Mark polled collections that disappeared from Spotify as inactive.
+
+        Manual sources are never touched: they are not part of a Spotify
+        response. ``channel_id`` is reserved for per-channel source sets.
+        """
+        seen_set = set(seen)
+        async with self.transaction():
+            rows = await self.fetch_all(
+                "SELECT id, spotify_id, collection_type, collection_id "
+                "FROM track_sources WHERE active=1 "
+                "AND collection_type IN ('liked', 'playlist')"
+            )
+            missing = [
+                row["id"]
+                for row in rows
+                if (
+                    row["spotify_id"],
+                    row["collection_type"],
+                    row["collection_id"],
+                )
+                not in seen_set
+            ]
+            for source_id in missing:
+                await self.execute(
+                    "UPDATE track_sources SET active=0 WHERE id=?", (source_id,)
+                )
+        return len(missing)
+
+    async def active_tracks_without_post(self, channel_id: int) -> list[Track]:
+        """Tracks with an active source and no post in this channel."""
+        rows = await self.fetch_all(
+            """
+            SELECT DISTINCT t.*
+            FROM tracks AS t
+            JOIN track_sources AS s ON s.spotify_id = t.spotify_id
+            WHERE s.active = 1
+              AND NOT EXISTS (
+                SELECT 1 FROM posts AS p
+                WHERE p.channel_id = ? AND p.spotify_id = t.spotify_id
+              )
+            ORDER BY t.spotify_id
+            """,
+            (channel_id,),
+        )
+        return [self._track_from_row(row) for row in rows]
+
+    async def enqueue_job(
+        self,
+        *,
+        channel_id: int,
+        kind: JobKind,
+        spotify_id: str | None = None,
+        file_path: Path | None = None,
+        file_unique_id: str | None = None,
+        priority: int = 0,
+        order_key: int = 0,
+        raw_chat_id: int | None = None,
+        raw_message_id: int | None = None,
+        available_at: str | None = None,
+    ) -> int | None:
+        """Insert a scheduled job, or requeue it if it was cancelled.
+
+        An existing pending/processing/done/failed/missing job blocks a new
+        scheduled job for the same track. Returns the job id, or ``None`` when
+        an existing job was left untouched.
+        """
+        now = utcnow_iso()
+        sql = """
+            INSERT INTO jobs (
+              channel_id, spotify_id, file_path, file_unique_id, kind, priority,
+              status, attempts, order_key, raw_chat_id, raw_message_id,
+              available_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(channel_id, spotify_id) DO UPDATE SET
+              kind=excluded.kind,
+              priority=MAX(jobs.priority, excluded.priority),
+              status='pending',
+              attempts=0,
+              last_error=NULL,
+              order_key=excluded.order_key,
+              available_at=excluded.available_at,
+              updated_at=excluded.updated_at
+            WHERE jobs.status='cancelled'
+            RETURNING id
+        """
+        params = (
+            channel_id,
+            spotify_id,
+            file_path,
+            file_unique_id,
+            kind,
+            priority,
+            order_key,
+            raw_chat_id,
+            raw_message_id,
+            available_at,
+            now,
+            now,
+        )
+        row = await self._execute_returning(sql, params)
+        return int(row["id"]) if row is not None else None
+
+    async def insert_job(self, job: Job) -> int:
+        """Insert a job and return its id; raises ``IntegrityError`` on a conflict."""
+        sql = """
+            INSERT INTO jobs (
+              channel_id, spotify_id, file_path, file_unique_id, kind, priority,
+              status, attempts, last_error, order_key, raw_chat_id,
+              raw_message_id, available_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            RETURNING id
+        """
+        params = (
+            job.channel_id,
+            job.spotify_id,
+            job.file_path,
+            job.file_unique_id,
+            job.kind,
+            job.priority,
+            job.status,
+            job.attempts,
+            job.last_error,
+            job.order_key,
+            job.raw_chat_id,
+            job.raw_message_id,
+            job.available_at,
+            job.created_at,
+            job.updated_at,
+        )
+        row = await self._execute_returning(sql, params)
+        if row is None:
+            raise RuntimeError("insert into jobs returned no id")
+        return int(row["id"])
+
+    async def find_job_for_manual(
+        self,
+        channel_id: int,
+        spotify_id: str | None,
+        file_unique_id: str | None,
+    ) -> Job | None:
+        """Find the job an incoming manual drop collides with."""
+        row: dict[str, Any] | None = None
+        if spotify_id is not None:
+            row = await self.fetch_one(
+                "SELECT * FROM jobs WHERE channel_id=? AND spotify_id=? LIMIT 1",
+                (channel_id, spotify_id),
+            )
+        if row is None and file_unique_id is not None:
+            row = await self.fetch_one(
+                "SELECT * FROM jobs WHERE channel_id=? AND file_unique_id=? LIMIT 1",
+                (channel_id, file_unique_id),
+            )
+        return self._job_from_row(row) if row is not None else None
+
+    async def promote_manual_job(
+        self,
+        job_id: int,
+        *,
+        channel_id: int,
+        spotify_id: str | None,
+        file_path: Path | None,
+        file_unique_id: str | None,
+        raw_chat_id: int | None,
+        raw_message_id: int | None,
+        priority: int = 100,
+    ) -> None:
+        """Turn a colliding job into a high-priority manual job."""
+        # Do not copy an identity that another job already owns: the unique
+        # (channel_id, spotify_id) / (channel_id, file_unique_id) keys win.
+        if spotify_id is not None and await self.scalar(
+            "SELECT 1 FROM jobs WHERE channel_id=? AND spotify_id=? AND id<>?",
+            (channel_id, spotify_id, job_id),
+        ):
+            spotify_id = None
+        if file_unique_id is not None and await self.scalar(
+            "SELECT 1 FROM jobs WHERE channel_id=? AND file_unique_id=? AND id<>?",
+            (channel_id, file_unique_id, job_id),
+        ):
+            file_unique_id = None
+        await self.execute(
+            """
+            UPDATE jobs SET
+              priority=MAX(priority, ?),
+              kind='manual',
+              status=CASE WHEN status IN ('processing', 'done') THEN status
+                          ELSE 'pending' END,
+              attempts=CASE WHEN status IN ('processing', 'done') THEN attempts
+                            ELSE 0 END,
+              last_error=CASE WHEN status IN ('processing', 'done') THEN last_error
+                              ELSE NULL END,
+              available_at=CASE WHEN status IN ('processing', 'done') THEN available_at
+                                ELSE NULL END,
+              spotify_id=COALESCE(spotify_id, ?),
+              file_path=COALESCE(?, file_path),
+              file_unique_id=COALESCE(file_unique_id, ?),
+              raw_chat_id=COALESCE(?, raw_chat_id),
+              raw_message_id=COALESCE(?, raw_message_id),
+              updated_at=?
+            WHERE id=?
+            """,
+            (
+                priority,
+                spotify_id,
+                file_path,
+                file_unique_id,
+                raw_chat_id,
+                raw_message_id,
+                utcnow_iso(),
+                job_id,
+            ),
+        )
+
+    async def claim_job(
+        self, channel_id: int, kind: JobKind | None = None
+    ) -> Job | None:
+        """Atomically move the next pending job to ``processing``."""
+        now = utcnow_iso()
+        kind_clause = "AND kind = ?" if kind is not None else ""
+        params: list[Any] = [now, channel_id, now]
+        if kind is not None:
+            params.append(kind)
+        sql = f"""
+            UPDATE jobs SET status='processing', updated_at=?
+            WHERE id = (
+              SELECT id FROM jobs
+              WHERE channel_id=?
+                AND status='pending'
+                AND (available_at IS NULL OR available_at <= ?)
+                {kind_clause}
+              ORDER BY priority DESC, order_key ASC, created_at ASC, id ASC
+              LIMIT 1
+            ) AND status='pending'
+            RETURNING *
+        """
+        async with self.transaction(), self.connection.execute(
+            sql, self._params(params)
+        ) as cursor:
+            row = await cursor.fetchone()
+        return self._job_from_row(dict(row)) if row is not None else None
+
+    async def cancel_inactive_jobs(self, channel_id: int) -> int:
+        """Cancel pending scheduled jobs whose track has no active source."""
+        async with self.transaction(), self.connection.execute(
+            """
+                UPDATE jobs SET status='cancelled', updated_at=?
+                WHERE channel_id=?
+                  AND status='pending'
+                  AND kind IN ('backfill', 'steady')
+                  AND spotify_id IS NOT NULL
+                  AND NOT EXISTS (
+                    SELECT 1 FROM track_sources AS s
+                    WHERE s.spotify_id = jobs.spotify_id AND s.active = 1
+                  )
+                """,
+            (utcnow_iso(), channel_id),
+        ) as cursor:
+            changed = cursor.rowcount
+        return int(changed) if changed and changed > 0 else 0
+
+    async def complete_job(self, job_id: int, post: Post) -> None:
+        """Insert the post and mark the job done in one transaction."""
+        async with self.transaction():
+            await self.insert_post(post)
+            await self.execute(
+                "UPDATE jobs SET status='done', last_error=NULL, available_at=NULL, "
+                "updated_at=? WHERE id=?",
+                (utcnow_iso(), job_id),
+            )
+
+    async def fail_job(
+        self,
+        job_id: int,
+        error: str,
+        status: JobStatus,
+        available_at: str | None,
+    ) -> None:
+        """Record a failed attempt and schedule the next retry."""
+        await self.execute(
+            "UPDATE jobs SET status=?, last_error=?, attempts=attempts+1, "
+            "available_at=?, updated_at=? WHERE id=?",
+            (status, error, available_at, utcnow_iso(), job_id),
+        )
 
     async def get_primary_source(self, spotify_id: str) -> TrackSource | None:
         track = await self.fetch_one(
