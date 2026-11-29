@@ -1,14 +1,14 @@
 # Отчёт: Spotify → Telegram, v3
 
 **Ветка:** `main` (рабочая ветка `telefy-control`)  
-**Последний код-коммит:** `2c2802a` (v3.1 control panel)  
+**Последний код-коммит:** `2617eb4` (v3.1 control panel + review fixes)  
 **Репозиторий:** `F:\projects\bots\spotify-bot-v3`
 
 ## Автоматические гейты
 
 - `ruff check .` — clean.
-- `mypy .` — clean (44 source files).
-- `pytest -q` — **519 passed, 4 skipped**.
+- `mypy .` - clean (51 source files).
+- `pytest -q` - **537 passed, 4 skipped**.
 - `python -m spotify_bot render --dry-run --out STATE/preview` — 3 PNG, проверены 1440×1080.
 - `scripts/gates.ps1` / `scripts/gates.sh` — exit 0 (из активированного `.venv`).
 
@@ -41,6 +41,27 @@ bash scripts/gates.sh
 - Rich `sendRichMessage` dashboard with `<tg-button>` actions and premium emoji
   from `TgAndroidIcons`; fallback to plain text + inline keyboard.
 - `PROD_ENABLED` remains a restart/env decision; the panel only shows it.
+
+### Review fixes
+
+- Poll reads whole collections into memory and commits one revision-checked
+  snapshot; a disable/remove/re-enable during a slow Spotify fetch cannot be
+  undone, and a failed page keeps the previous source set.
+- Pause is checked before every claim and serialized with the first Telegram
+  send; a job stopped before sending returns to `pending` without an error or a
+  cadence shift.
+- Pending `steady` jobs are promoted to `backfill` when their track joins a new
+  backfill source; disabled/removed sources cannot be claimed.
+- Partial source failures are reported per collection (`SyncSummary.errors`) and
+  rendered on the dashboard; adding a playlist still succeeds if its first sync
+  fails, with a clear notice.
+- Rich-button and inline-keyboard actions come from one list, including
+  per-playlist rows; a custom-emoji rejection retries rich HTML without
+  `<tg-emoji>` before the plain-text fallback.
+- Spotify February 2026 Development Mode is supported (`/playlists/{id}/items`,
+  `items`/`item`, content-access check), with a fallback to `/tracks`.
+- Bootstrap removes Spotify sources that have no collection row; `aiogram` is
+  pinned to `>=3.34` for `InputRichMessage`.
 
 ## Что не прогнано (честно)
 
