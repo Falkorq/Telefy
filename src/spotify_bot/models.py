@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 CollectionType = Literal["liked", "playlist", "manual"]
+CollectionKind = Literal["liked", "playlist"]
 JobKind = Literal["backfill", "steady", "manual"]
 JobStatus = Literal["pending", "processing", "missing", "failed", "cancelled", "done"]
 ManualIngestStatus = Literal["queued", "posted", "duplicate", "failed"]
@@ -46,6 +47,23 @@ class TrackSource:
     added_at: str | None = None
     active: bool = True
     id: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Collection:
+    """A Spotify source shown in the owner panel."""
+
+    id: str
+    kind: CollectionKind
+    name: str
+    owner_name: str | None = None
+    image_url: str | None = None
+    track_count: int | None = None
+    enabled: bool = True
+    backfill_pending: bool = False
+    added_at: str = field(default_factory=utcnow_iso)
+    last_polled_at: str | None = None
+    last_error: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
