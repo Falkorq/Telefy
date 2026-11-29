@@ -33,6 +33,12 @@ class TokenProvider(Protocol):
 
 _WORD_CHARS = re.compile(r"[\W_]+", re.UNICODE)
 _ISRC_CHARS = re.compile(r"[^A-Z0-9]+")
+_PLAYLIST_URL_RE = re.compile(
+    r"(?:https?://)?open\.spotify\.com/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]+)",
+    re.IGNORECASE,
+)
+_PLAYLIST_URI_RE = re.compile(r"spotify:playlist:([A-Za-z0-9]+)", re.IGNORECASE)
+_PLAYLIST_BARE_ID_RE = re.compile(r"[A-Za-z0-9]{22}")
 
 
 @dataclass(frozen=True)
@@ -45,6 +51,28 @@ class TrackSourceItem:
 class PlaylistInfo:
     id: str
     name: str
+    owner_name: str | None = None
+    image_url: str | None = None
+    track_count: int | None = None
+    url: str | None = None
+
+
+def parse_playlist_id(text: str) -> str | None:
+    """Extract a playlist id from a URL, Spotify URI or bare id.
+
+    Accepts ``https://open.spotify.com/playlist/<id>`` (including localized
+    ``/intl-xx/`` paths and query strings), ``spotify:playlist:<id>`` and a
+    bare 22-character Spotify id. Returns ``None`` for anything else.
+    """
+    value = text.strip()
+    if not value:
+        return None
+    match = _PLAYLIST_URL_RE.search(value) or _PLAYLIST_URI_RE.search(value)
+    if match is not None:
+        return match.group(1)
+    if _PLAYLIST_BARE_ID_RE.fullmatch(value):
+        return value
+    return None
 
 
 def _norm(value: str) -> str:
@@ -190,9 +218,32 @@ class SpotifyClient:
 
     async def get_playlist(self, playlist_id: str) -> PlaylistInfo:
         payload = await self._get_json(f"/playlists/{playlist_id}")
+
+        owner = payload.get("owner")
+        owner_name = _as_str(owner.get("display_name")) if isinstance(owner, dict) else None
+
+        images = payload.get("images")
+        image_url: str | None = None
+        if isinstance(images, list) and images and isinstance(images[0], dict):
+            image_url = _as_str(images[0].get("url"))
+
+        tracks = payload.get("tracks")
+        track_count = _as_int(tracks.get("total")) if isinstance(tracks, dict) else None
+
+        external_urls = payload.get("external_urls")
+        url = (
+            _as_str(external_urls.get("spotify"))
+            if isinstance(external_urls, dict)
+            else None
+        )
+
         return PlaylistInfo(
             id=str(payload.get("id") or playlist_id),
             name=str(payload.get("name") or ""),
+            owner_name=owner_name,
+            image_url=image_url,
+            track_count=track_count,
+            url=url,
         )
 
     async def search_track(
