@@ -1,0 +1,229 @@
+import sqlite3
+from dataclasses import replace
+
+import pytest
+
+from spotify_bot.db import Database
+from spotify_bot.models import ManualIngest, Post, TrackSource
+
+
+@pytest.mark.asyncio
+async def test_migrate_creates_tables(tmp_path):
+    db = Database(tmp_path / "test.db")
+    await db.connect()
+    await db.migrate()
+    rows = await db.fetch_all("select name from sqlite_master where type='table'")
+    names = {row["name"] for row in rows}
+    assert {
+        "tracks",
+        "track_sources",
+        "files",
+        "jobs",
+        "posts",
+        "manual_ingest",
+        "auth",
+        "runtime_state",
+        "schema_version",
+    } <= names
+    assert await db.get_state("missing", "fallback") == "fallback"
+    await db.close()
+
+
+@pytest.mark.asyncio
+async def test_schema_has_required_columns(db):
+    tracks = {row["name"] for row in await db.fetch_all("pragma table_info(tracks)")}
+    assert {"album_type", "total_tracks", "primary_source_id"} <= tracks
+
+    files = {row["name"] for row in await db.fetch_all("pragma table_info(files)")}
+    assert {"deleted_at", "matched_spotify_id", "created_at"} <= files
+
+    jobs = {row["name"] for row in await db.fetch_all("pragma table_info(jobs)")}
+    assert {
+        "raw_chat_id",
+        "raw_message_id",
+        "file_unique_id",
+        "order_key",
+        "available_at",
+    } <= jobs
+
+    posts = {row["name"] for row in await db.fetch_all("pragma table_info(posts)")}
+    assert {"post_key", "photo_message_id", "audio_message_id"} <= posts
+
+    ingests = {row["name"] for row in await db.fetch_all("pragma table_info(manual_ingest)")}
+    assert {"ingest_key", "update_id", "file_unique_id", "status"} <= ingests
+
+
+@pytest.mark.asyncio
+async def test_sqlite_pragmas(db):
+    assert (await db.scalar("pragma journal_mode")).lower() == "wal"
+    assert await db.scalar("pragma busy_timeout") == 5000
+    assert await db.scalar("pragma foreign_keys") == 1
+
+
+@pytest.mark.asyncio
+async def test_migrate_is_idempotent(db):
+    await db.migrate()
+    await db.migrate()
+    assert await db.scalar("select count(*) from schema_version") == 1
+
+
+@pytest.mark.asyncio
+async def test_state_roundtrip(db):
+    await db.set_state("last_poll_at", "2026-11-29T10:00:00+00:00")
+    assert await db.get_state("last_poll_at") == "2026-11-29T10:00:00+00:00"
+    await db.set_state("last_poll_at", "2026-11-29T10:15:00+00:00")
+    assert await db.get_state("last_poll_at") == "2026-11-29T10:15:00+00:00"
+    assert await db.get_state("unknown", 42) == 42
+
+
+@pytest.mark.asyncio
+async def test_track_and_source_upserts(db, track):
+    await db.upsert_track(track)
+    await db.upsert_track(replace(track, title="Renamed"))
+    assert await db.scalar("select count(*) from tracks") == 1
+
+    source = TrackSource(
+        spotify_id=track.spotify_id,
+        collection_type="playlist",
+        collection_id="playlist-1",
+        collection_name="Old name",
+        position=3,
+        added_at="2024-01-02T03:04:05+00:00",
+    )
+    await db.upsert_source(source)
+    await db.upsert_source(replace(source, collection_name="New name", position=4))
+    assert await db.scalar("select count(*) from track_sources") == 1
+
+    primary = await db.get_primary_source(track.spotify_id)
+    assert primary is not None
+    assert primary.collection_name == "New name"
+    assert primary.position == 4
+
+    await db.upsert_source(
+        replace(
+            source,
+            collection_type="manual",
+            collection_id="200",
+            collection_name="From channel",
+            position=None,
+        )
+    )
+    primary = await db.get_primary_source(track.spotify_id)
+    assert primary is not None
+    assert primary.collection_type == "manual"
+
+
+@pytest.mark.asyncio
+async def test_get_active_tracks_excludes_inactive_sources(db, track):
+    await db.upsert_track(track)
+    await db.upsert_source(
+        TrackSource(
+            spotify_id=track.spotify_id,
+            collection_type="liked",
+            collection_id="liked",
+            collection_name="Избранное",
+            position=1,
+        )
+    )
+    tracks = await db.get_active_tracks(200)
+    assert [item.spotify_id for item in tracks] == [track.spotify_id]
+    assert tracks[0].album_type == "album"
+
+    await db.execute("update track_sources set active=0")
+    assert await db.get_active_tracks(200) == []
+
+
+@pytest.mark.asyncio
+async def test_file_upsert_and_listing(db, track, audio_file):
+    await db.upsert_track(track)
+    file = replace(audio_file, matched_spotify_id=track.spotify_id)
+    await db.upsert_file(file)
+    await db.upsert_file(replace(file, bitrate=256_000))
+    files = await db.get_files()
+    assert len(files) == 1
+    assert files[0].path == file.path
+    assert files[0].bitrate == 256_000
+    assert files[0].deleted_at is None
+
+
+@pytest.mark.asyncio
+async def test_manual_ingest_is_recorded_once(db):
+    ingest = ManualIngest(
+        ingest_key="200:7",
+        channel_id=200,
+        message_id=7,
+        update_id=1,
+        file_unique_id="file-1",
+        status="queued",
+    )
+    assert await db.record_manual_ingest(ingest) is True
+    assert await db.record_manual_ingest(ingest) is False
+    assert (
+        await db.record_manual_ingest(
+            replace(ingest, ingest_key="200:7-retry")
+        )
+        is False
+    )
+    assert await db.scalar("select count(*) from manual_ingest") == 1
+
+
+@pytest.mark.asyncio
+async def test_posts_are_deduped_per_channel(db):
+    post = Post(
+        channel_id=200,
+        post_key="spotify:sp-1",
+        spotify_id="sp-1",
+        file_unique_id="file-1",
+        photo_message_id=10,
+        audio_message_id=11,
+    )
+    await db.insert_post(post)
+    assert await db.count_posts(200) == 1
+    assert await db.count_posts(100) == 0
+
+    found = await db.get_post(200, spotify_id="sp-1")
+    assert found is not None
+    assert found.post_key == "spotify:sp-1"
+    assert found.photo_message_id == 10
+
+    found = await db.get_post(200, file_unique_id="file-1")
+    assert found is not None
+    assert found.spotify_id == "sp-1"
+
+    await db.insert_post(
+        Post(channel_id=100, post_key="spotify:sp-1", spotify_id="sp-1")
+    )
+    assert await db.count_posts(100) == 1
+
+    with pytest.raises(sqlite3.IntegrityError):
+        await db.insert_post(
+            Post(channel_id=200, post_key="spotify:other", spotify_id="sp-1")
+        )
+    with pytest.raises(sqlite3.IntegrityError):
+        await db.insert_post(
+            Post(channel_id=200, post_key="file:file-1", file_unique_id="file-1")
+        )
+
+
+@pytest.mark.asyncio
+async def test_get_post_matches_either_key(db):
+    await db.insert_post(
+        Post(
+            channel_id=200,
+            post_key="file:file-1",
+            file_unique_id="file-1",
+        )
+    )
+    found = await db.get_post(200, spotify_id="other", file_unique_id="file-1")
+    assert found is not None
+    assert found.post_key == "file:file-1"
+    assert await db.get_post(100, file_unique_id="file-1") is None
+
+
+@pytest.mark.asyncio
+async def test_foreign_keys_are_enforced(db):
+    with pytest.raises(sqlite3.IntegrityError):
+        await db.execute(
+            "insert into track_sources (spotify_id, collection_type, collection_name)"
+            " values ('missing', 'liked', 'Избранное')"
+        )
