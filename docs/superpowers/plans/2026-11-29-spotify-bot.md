@@ -242,8 +242,9 @@ git commit -m "feat: project skeleton, config, models, database"
 
 **Interfaces:**
 - Produces `PkcePair(verifier, challenge)`; `create_pkce() -> PkcePair`; `build_auth_url(settings, state, pkce) -> str`; `async exchange_code(settings, code, verifier, http) -> SpotifyTokens`; `SpotifyTokens(access_token, refresh_token, expires_at)`.
-- Produces `SpotifyAuth(db, settings, http)` with `async ensure_token() -> str`; stores JSON under `auth` key `spotify_tokens` via `db.set_auth`, reads via `db.get_auth`; refreshes when `<60s` left.
-- Produces `SpotifyClient(http, token_provider: Callable[[], Awaitable[str]])` with `async get_track(track_id) -> Track`; `async search_track(isrc: str | None, title: str, artist: str) -> Track | None`; `iter_liked() -> AsyncIterator[TrackSourceItem]`; `iter_playlist_tracks(playlist_id) -> AsyncIterator[TrackSourceItem]`; `async get_playlist(playlist_id) -> PlaylistInfo`.
+- Produces `SpotifyAuth(db, settings, http)` with `async ensure_token(force: bool = False) -> str`; stores JSON under `auth` key `spotify_tokens` via `db.set_auth`, reads via `db.get_auth`; refreshes when `<60s` left or `force=True`.
+- Produces `TokenProvider` protocol: `async def __call__(force: bool = False) -> str`; `SpotifyAuth.ensure_token` satisfies it.
+- Produces `SpotifyClient(http, token_provider: TokenProvider)` with `async get_track(track_id) -> Track`; `async search_track(isrc: str | None, title: str, artist: str, duration_ms: int | None = None) -> Track | None`; `iter_liked() -> AsyncIterator[TrackSourceItem]`; `iter_playlist_tracks(playlist_id) -> AsyncIterator[TrackSourceItem]`; `async get_playlist(playlist_id) -> PlaylistInfo`.
 - `TrackSourceItem(track: Track, source: TrackSource)`; `PlaylistInfo(id: str, name: str)`.
 
 - [ ] **Step 1: Write failing auth tests**
@@ -287,7 +288,7 @@ async def test_get_track_maps_metadata(respx_mock):
     respx_mock.get("https://api.spotify.com/v1/tracks/abc").mock(
         return_value=httpx.Response(200, json=track_json)
     )
-    async def token(): return "token"
+    async def token(force: bool = False): return "token"
     client = SpotifyClient(httpx.AsyncClient(), token)
     track = await client.get_track("abc")
     assert track.title == "The Less I Know the Better"
@@ -299,9 +300,9 @@ async def test_search_track_by_isrc(respx_mock):
     respx_mock.get("https://api.spotify.com/v1/search").mock(
         return_value=httpx.Response(200, json={"tracks": {"items": [track_json]}})
     )
-    async def token(): return "token"
+    async def token(force: bool = False): return "token"
     client = SpotifyClient(httpx.AsyncClient(), token)
-    track = await client.search_track("USQE91500001", "The Less I Know the Better", "Tame Impala")
+    track = await client.search_track("USQE91500001", "The Less I Know the Better", "Tame Impala", 216000)
     assert track.isrc == "USQE91500001"
 
 @pytest.mark.asyncio
@@ -818,7 +819,7 @@ Expected: FAIL.
 1. `ingest_key = f"{req.channel_id}:{req.message_id}"`; `ManualIngest` row; `record_manual_ingest`; if false -> `ignored`.
 2. Extract Spotify ID from `req.text` or caption (caller passes caption as text).
 3. If link: `track = await spotify.get_track(id)`; if file also present, download and use as file; if only link, `file_path=None`.
-4. If no link and file: download; `file = analyze_file(path)`; `track = await spotify.search_track(file.isrc, file.title or "", file.artist or "")`. If no match, `track=None` and post by file tags with «без Spotify» (manual only). This is the only path that creates a manual post without Spotify.
+4. If no link and file: download; `file = analyze_file(path)`; `track = await spotify.search_track(file.isrc, file.title or "", file.artist or "", int(file.duration_s * 1000))`. If no match, `track=None` and post by file tags with «без Spotify» (manual only). This is the only path that creates a manual post without Spotify.
 5. Duplicate check: `post = await db.get_post(channel_id, spotify_id=track.spotify_id if track else None, file_unique_id=req.file_unique_id)`; if found -> `link = await sender.post_url(post.channel_id, post.photo_message_id)`, delete raw, DM «уже было + <link>», mark duplicate.
 6. Enqueue manual job: `await queue.enqueue_manual(channel_id, track.spotify_id if track else None, file_path, req.file_unique_id, raw_chat_id=channel_id, raw_message_id=req.message_id)`; set manual_ingest status queued; return.
 7. On error: set failed; DM; raw stays; return failed.
@@ -959,7 +960,7 @@ def test_dispatcher_has_channel_post(settings, manual):
 
 `create_dispatcher` uses `Dispatcher()` and registers `@dp.channel_post()`; filter function checks channel ID and marker. `run_bot` starts all services; use `asyncio.gather` for scheduler/health; `dp.start_polling(bot)`. On startup, `bot.get_me()` and `get_chat_member` check admin rights; log/DM. `notify_owner` on fatal.
 
-Wiring for the provider chain: `LocalProvider(db)`, `StreamripProvider(STATE/tmp, streamrip_config, urls_for_track)`, `YtDlpProvider(STATE/tmp, settings.ytdlp_cookies_file)`. `urls_for_track(track)` returns `[]` if no `spotify_url`; otherwise `links = await fetch_platform_links(track.spotify_url, http)` and `[u for u in (links.tidal, links.qobuz, links.deezer) if u]`. Order follows `settings.provider_order`.
+Wiring for the provider chain: `LocalProvider(db)`, `StreamripProvider(STATE/tmp, streamrip_config, urls_for_track)`, `YtDlpProvider(STATE/tmp, settings.ytdlp_cookies_file)`. `urls_for_track(track)` returns `[]` if no `spotify_url`; otherwise `links = await fetch_platform_links(track.spotify_url, http)` and `[u for u in (links.tidal, links.qobuz, links.deezer) if u]`. Order follows `settings.provider_order`. Construct `SpotifyClient(http, auth.ensure_token)`; `TokenProvider` force-refresh is handled inside the client on 401.
 
 - [ ] **Step 3: Write Docker files**
 
@@ -1010,7 +1011,7 @@ git commit -m "feat: bot wiring, Docker, local Bot API runbook"
 - Test: `tests/test_cli.py`
 
 **Interfaces:**
-- `bot auth` — run PKCE flow; print URL; prompt redirect URL/code; store token.
+- `bot auth` — run PKCE flow; print URL; prompt redirect URL/code; `exchange_code` then persist via `SpotifyAuth.save_tokens` (or `set_auth`) so the refresh token survives restart.
 - `bot poll` — poll once, print `PollResult`.
 - `bot scan` — scan `INBOX` files, `analyze_file`, upsert; print count.
 - `bot coverage [--fetch] [--csv] [--json] [--on-disk]` — print report; `--fetch` runs acquirer for missing; `--csv` writes `STATE/reports/missing.csv`; `--json` prints JSON.
