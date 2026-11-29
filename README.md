@@ -1,55 +1,195 @@
-# spotify-bot-v3
+# Telefy
 
-Личный Telegram-канал, который сам наполняется треками из Spotify: плейлисты и «Мне нравится» → карточка 1440×1080 (4:3) + аудио. Ручной дроп файла или Spotify-ссылки в канал — дополнительный вход.
+> **Spotify → Telegram, beautifully.**
+> A personal channel that turns playlists and Liked Songs into a curated feed: one
+> 1440×1080 card, one audio file, zero manual filing.
 
-**Статус:** реализация v3 завершена; автоматические гейты зелёные (433 passed, 4 skipped, 3 PNG). Живой тест-канал, coverage на реальной библиотеке и Docker-прогон ждут секретов/VPS. Отчёт: `docs/REPORT.md`; эксплуатация — `docs/RUNBOOK.md`.
+[![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![aiogram](https://img.shields.io/badge/aiogram-3.34-2CA5E0?logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
+[![Bot API](https://img.shields.io/badge/Telegram_Bot_API-rich_messages-26A5E4?logo=telegram&logoColor=white)](https://core.telegram.org/bots/api)
+[![License](https://img.shields.io/badge/license-MIT-2ea44f)](LICENSE)
 
-- Дизайн: `docs/superpowers/specs/2026-11-29-spotify-bot-design.md`
-- Решения: `docs/DECISIONS.md`
-- План: `docs/superpowers/plans/2026-11-29-spotify-bot.md`
-- Состояние: `docs/ROADMAP.md`
-- Руководство: `docs/RUNBOOK.md`
-- Референс: `docs/ref.png`
+![Telefy card](docs/preview/card-mockup.png)
 
-## Установка для разработки
+## What it does
 
-```bash
-python -m venv .venv
-.venv/bin/pip install -e ".[dev,audio]"
+Telefy is a self-hosted Spotify → Telegram publisher.
+
+- **Pull, not push.** It reads Spotify playlists and Liked Songs through OAuth 2.0
+  PKCE, matches each track to local/high-quality audio, and publishes on a
+  backfill/steady schedule.
+- **Manual drops are welcome.** Drop an audio file or a Spotify track link into
+  the channel; Telefy detects it, publishes the formatted post, and removes the
+  raw message only after the photo and audio are safely sent.
+- **It measures coverage.** ISRC → normalized tags → RapidFuzz + duration, with
+  `bot coverage` and `reports/missing.csv` instead of guessing about the
+  library.
+- **It does not duplicate.** Per-channel dedup by Spotify ID and file unique ID,
+  durable SQLite state, restart-safe job claims, and crash recovery.
+- **It looks like the reference.** A white Material You surface, periwinkle
+  blobs, mint panel, eight metadata chips, Inter + Material Symbols, rendered
+  offline at 1440×1080 (4:3).
+
+## Architecture
+
+```text
+                 ┌──────────────────────────────┐
+ Spotify API ───▶│ poll: playlists + liked       │
+                 │ tracks / track_sources / jobs │
+                 └──────────────┬───────────────┘
+                                │ SQLite WAL
+                 ┌──────────────▼───────────────┐
+ channel_post ──▶│ manual drop: file / link      │
+                 │ ingest key + priority job     │
+                 └──────────────┬───────────────┘
+                                │
+                 ┌──────────────▼───────────────┐
+                 │ publish: acquire → verify     │
+                 │ transcode → card → photo+audio│
+                 │ delete raw only after success │
+                 └──────────────────────────────┘
 ```
 
-`[audio]` содержит только `yt-dlp`. `streamrip` опционален и не входит в
-extra: streamrip 2.x требует `Pillow<11`, а рендер карточек — `Pillow>=11`.
-Для локального streamrip используйте отдельное окружение:
+## Quick start
+
+### 1. Prerequisites
+
+- Python 3.12 (local development) or Docker + Docker Compose (VPS)
+- A Telegram bot and a channel where the bot is an admin with **post** and
+  **delete** rights
+- A Spotify app (`Client ID` + `Client Secret`) with the redirect URI from
+  `.env`
+- `api_id` / `api_hash` from [my.telegram.org](https://my.telegram.org) for the
+  local Bot API server (FLAC and >20 MB uploads)
+
+### 2. Configure
 
 ```bash
-python -m venv .venv-streamrip
-.venv-streamrip/bin/pip install streamrip==2.1.0
-.venv-streamrip/bin/rip --config-path STATE/streamrip.toml url <tidal-or-qobuz-url>
+cp .env.example .env
+$EDITOR .env
 ```
 
-Затем укажите `STREAMRIP_CONFIG=STATE/streamrip.toml` в `.env`. Docker-образ
-делает это автоматически (`/opt/streamrip`) и вызывает `rip` как subprocess.
+Fill at least `TG_BOT_TOKEN`, `TG_CHANNEL_ID`, `TG_TEST_CHANNEL_ID`,
+`TG_OWNER_ID`, `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`,
+`TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `PLAYLIST_IDS`.
 
-Секреты — только в `.env`, не в git и не в образе.
+### 3. Authorize Spotify once
 
-## Проверка
+```bash
+docker compose run --rm bot auth
+```
 
-Активируйте `.venv`, затем:
+The refresh token is stored in SQLite (`auth` table); `.env` is only a
+bootstrap.
+
+### 4. Check the library
+
+```bash
+docker compose run --rm bot coverage --fetch
+docker compose run --rm bot backfill --dry-run --limit 3
+```
+
+`coverage` prints the percentage, match-step breakdown, and top missing
+tracks; `--csv` writes `STATE/reports/missing.csv`.
+
+### 5. Run
+
+```bash
+docker compose up -d
+docker compose logs -f bot
+curl -fsS http://127.0.0.1:8080/healthz
+```
+
+The bot uses **long polling**, a persistent SQLite queue, APScheduler, and a
+small health endpoint. The default compose stack also runs the local Bot API
+server (`aiogram/telegram-bot-api`) with a shared read-only volume.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `bot auth` | One-time Spotify OAuth PKCE; stores tokens in SQLite |
+| `bot poll` | Fetch playlists + Liked Songs once |
+| `bot scan` | Index `INBOX/` audio into `files` |
+| `bot coverage [--fetch] [--fetch-limit N] [--csv] [--json] [--on-disk]` | Coverage report + `missing.csv` |
+| `bot backfill --dry-run [--limit N]` | Render the next cards without sending |
+| `bot render --dry-run [<file\|url>] [--out DIR]` | Render 1 or 3 PNGs, no Telegram |
+| `bot publish --once [--dry-run] [--spotify ID\|URL]` | Publish one card + audio |
+| `bot doctor` | Check env, dirs, fonts, ffmpeg, yt-dlp, DB, channel admin, disk |
+| `bot backup` | SQLite online backup |
+| `bot run` | Long polling + scheduler + health |
+
+Run from an activated `.venv`:
 
 ```powershell
 .venv\Scripts\Activate.ps1
 scripts\gates.ps1
 ```
 
-или на Linux/macOS:
+## Audio pipeline
 
-```bash
-source .venv/bin/activate
-bash scripts/gates.sh
+```text
+local INBOX → streamrip (Tidal/Qobuz via STREAMRIP_CONFIG)
+            → yt-dlp / YouTube → missing.csv
 ```
 
-Gate проверяет `ruff`, `mypy`, `pytest`, рендерит 3 PNG в `STATE/preview/` и
-проверяет, что их ровно три и каждая 1440×1080. Живой тест-канал, coverage на
-реальной библиотеке и Docker-прогон в automated gate не входят; чеклист —
-`docs/RUNBOOK.md`.
+Candidates are verified by ISRC, normalized tags, fuzzy title/artist, and
+duration. Version tokens (`live`, `acoustic`, `extended`, `remix`,
+`instrumental`) must match. Output is MP3/M4A AAC 320; everything else is
+transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
+320×320 thumbnail.
+
+## Card
+
+- 1440×1080 (4:3), PNG, 2× supersampling
+- `#F9F9FF` canvas, white surface, periwinkle blobs, mint wave
+- 8 chips: year, duration, explicit, quality + album type, track number, total
+  tracks, disc
+- Inter + Material Symbols Rounded, bundled with licenses; no internet needed
+  at render time
+- `bot render --dry-run` verifies three fixture cards at exactly 1440×1080
+
+## Data & safety
+
+- SQLite WAL, foreign keys, atomic `BEGIN IMMEDIATE` job claims
+- `posts` is unique per `(channel_id, post_key)`; test and prod are separate
+  archives
+- `STATE/backup/` keeps 7 daily SQLite backups
+- Secrets live only in `.env` / mounted secret files; the DB, WAL, SHM, and
+  backups are chmod 0600 on Linux
+- Raw manual posts are deleted only after photo + audio succeed
+- `PROD_ENABLED=false` by default: the bot listens to the test channel until
+  you explicitly switch
+
+## Tests
+
+```text
+ruff check .        clean
+mypy .              clean (44 source files)
+pytest -q           433 passed, 4 skipped
+render --dry-run    3 PNG verified at 1440×1080
+```
+
+The suite includes unit tests, a mocked end-to-end pipeline with real SQLite
+and the real card renderer, and gate scripts that reject stale/incorrect
+preview PNGs.
+
+## Docs
+
+- [Design](docs/superpowers/specs/2026-11-29-spotify-bot-design.md)
+- [Decisions](docs/DECISIONS.md)
+- [Plan](docs/superpowers/plans/2026-11-29-spotify-bot.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Runbook](docs/RUNBOOK.md)
+- [Final report](docs/REPORT.md)
+
+## Status
+
+The v3 implementation is complete and green on automated gates. Live
+Telegram/Spotify/Docker gates require real credentials, a test channel, and a
+VPS; they are intentionally not represented as passed. The owner control bot
+with rich messages is the next feature.
+
+## License
+
+MIT © 2026 Yui
