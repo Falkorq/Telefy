@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 from typing import Any
 
 import httpx
 import pytest
 
 from spotify_bot.spotify import client as client_module
+from spotify_bot.spotify.auth import TOKEN_URL, TOKENS_KEY, SpotifyAuth, SpotifyAuthError
 from spotify_bot.spotify.client import PlaylistInfo, SpotifyClient, TrackSourceItem
 
 API = "https://api.spotify.com/v1"
 
 
-async def fake_token() -> str:
+async def fake_token(*, force: bool = False) -> str:
     return "token"
 
 
@@ -194,6 +198,32 @@ async def test_search_track_returns_none_when_nothing_scores(http, respx_mock):
 
 
 @pytest.mark.asyncio
+async def test_search_track_rejects_low_fuzzy_score(http, respx_mock):
+    respx_mock.get(f"{API}/search").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "tracks": {
+                    "items": [
+                        track_payload(
+                            "unrelated",
+                            title="Something Else",
+                            artist="Other Artist",
+                        )
+                    ]
+                }
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    result = await client.search_track(None, "Yesterday", "The Beatles")
+
+    assert result is None
+    assert client_module.MIN_FUZZY_SCORE == 90
+
+
+@pytest.mark.asyncio
 async def test_liked_pagination(http, respx_mock):
     def handler(request: httpx.Request) -> httpx.Response:
         offset = int(request.url.params["offset"])
@@ -292,6 +322,53 @@ async def test_playlist_pagination_uses_playlist_name(http, respx_mock):
 
 
 @pytest.mark.asyncio
+async def test_playlist_skips_local_unavailable_and_episode_items(http, respx_mock):
+    respx_mock.get(f"{API}/playlists/p1").mock(
+        return_value=httpx.Response(200, json={"id": "p1", "name": "Road Trip"})
+    )
+    respx_mock.get(f"{API}/playlists/p1/tracks").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "items": [
+                    {
+                        "added_at": "2024-01-01T00:00:00Z",
+                        "track": {
+                            "id": None,
+                            "name": "Local File",
+                            "is_local": True,
+                        },
+                    },
+                    {
+                        "added_at": "2024-01-02T00:00:00Z",
+                        "track": {"name": "Unavailable"},
+                    },
+                    {
+                        "added_at": "2024-01-03T00:00:00Z",
+                        "track": {
+                            "id": "episode-1",
+                            "name": "An Episode",
+                            "type": "episode",
+                        },
+                    },
+                    {
+                        "added_at": "2024-01-04T00:00:00Z",
+                        "track": track_payload("b"),
+                    },
+                ],
+                "next": None,
+            },
+        )
+    )
+    client = SpotifyClient(http, fake_token)
+
+    items = [item async for item in client.iter_playlist_tracks("p1")]
+
+    assert [item.track.spotify_id for item in items] == ["b"]
+    assert [item.source.position for item in items] == [4]
+
+
+@pytest.mark.asyncio
 async def test_get_playlist_maps_name(http, respx_mock):
     respx_mock.get(f"{API}/playlists/p1").mock(
         return_value=httpx.Response(200, json={"id": "p1", "name": "Road Trip"})
@@ -327,6 +404,51 @@ async def test_429_honours_retry_after(http, respx_mock, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_429_caps_huge_retry_after_at_60_seconds(http, respx_mock, monkeypatch):
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr(client_module, "_sleep", fake_sleep)
+    respx_mock.get(f"{API}/tracks/abc").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "3600"}),
+            httpx.Response(200, json=track_payload()),
+        ]
+    )
+    client = SpotifyClient(http, fake_token)
+
+    await client.get_track("abc")
+
+    assert delays == [60.0]
+
+
+@pytest.mark.asyncio
+async def test_429_parses_http_date_retry_after(http, respx_mock, monkeypatch):
+    delays: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        delays.append(seconds)
+
+    monkeypatch.setattr(client_module, "_sleep", fake_sleep)
+    retry_at = format_datetime(
+        datetime.now(UTC) + timedelta(seconds=120), usegmt=True
+    )
+    respx_mock.get(f"{API}/tracks/abc").mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": retry_at}),
+            httpx.Response(200, json=track_payload()),
+        ]
+    )
+    client = SpotifyClient(http, fake_token)
+
+    await client.get_track("abc")
+
+    assert delays == [60.0]
+
+
+@pytest.mark.asyncio
 async def test_5xx_uses_exponential_backoff(http, respx_mock, monkeypatch):
     delays: list[float] = []
 
@@ -350,14 +472,12 @@ async def test_5xx_uses_exponential_backoff(http, respx_mock, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_401_retries_with_a_fresh_token(http, respx_mock):
-    tokens = iter(["stale", "fresh"])
-    token_calls: list[str] = []
+async def test_401_retries_with_forced_refresh(http, respx_mock):
+    force_calls: list[bool] = []
 
-    async def provider() -> str:
-        token = next(tokens)
-        token_calls.append(token)
-        return token
+    async def provider(*, force: bool = False) -> str:
+        force_calls.append(force)
+        return "fresh" if force else "stale"
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.headers.get("Authorization") == "Bearer stale":
@@ -370,7 +490,70 @@ async def test_401_retries_with_a_fresh_token(http, respx_mock):
     result = await client.get_track("abc")
 
     assert result.spotify_id == "abc"
-    assert token_calls == ["stale", "fresh"]
+    assert force_calls == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_401_after_forced_refresh_raises_without_retry_loop(http, respx_mock):
+    force_calls: list[bool] = []
+
+    async def provider(*, force: bool = False) -> str:
+        force_calls.append(force)
+        return "same"
+
+    route = respx_mock.get(f"{API}/tracks/abc").mock(
+        return_value=httpx.Response(401)
+    )
+    client = SpotifyClient(http, provider)
+
+    with pytest.raises(SpotifyAuthError, match="forced refresh"):
+        await client.get_track("abc")
+
+    assert force_calls == [False, True]
+    assert len(route.calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_client_401_forces_refresh_through_spotify_auth(
+    db, settings, http, respx_mock
+):
+    await db.set_auth(
+        TOKENS_KEY,
+        json.dumps(
+            {
+                "access_token": "stale",
+                "refresh_token": "r1",
+                "expires_at": 4102444800.0,
+            }
+        ),
+    )
+    token_route = respx_mock.post(TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "fresh",
+                "refresh_token": "r2",
+                "expires_in": 3600,
+            },
+        )
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.headers.get("Authorization") == "Bearer stale":
+            return httpx.Response(401)
+        return httpx.Response(200, json=track_payload())
+
+    respx_mock.get(f"{API}/tracks/abc").mock(side_effect=handler)
+    auth = SpotifyAuth(db, settings, http)
+    client = SpotifyClient(http, auth.ensure_token)
+
+    result = await client.get_track("abc")
+
+    assert result.spotify_id == "abc"
+    assert len(token_route.calls) == 1
+    payload = json.loads(await db.get_auth(TOKENS_KEY))
+    assert payload["access_token"] == "fresh"
+    assert payload["refresh_token"] == "r2"
 
 
 @pytest.mark.asyncio

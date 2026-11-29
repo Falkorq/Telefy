@@ -136,12 +136,18 @@ class SpotifyAuth:
         self.http = http
         self._lock = asyncio.Lock()
 
-    async def ensure_token(self) -> str:
-        """Return a usable access token, refreshing it if it expires soon."""
+    async def ensure_token(self, force: bool = False) -> str:
+        """Return a usable access token, refreshing it if needed.
+
+        ``force=True`` refreshes even when the cached token is still inside
+        its local expiry window. The client uses it after a 401 because the
+        server may have revoked or expired the token early.
+        """
         async with self._lock:
             tokens = await self._load_tokens()
             if (
-                tokens is not None
+                not force
+                and tokens is not None
                 and tokens.expires_at - time.time() >= EXPIRY_MARGIN_SECONDS
             ):
                 return tokens.access_token

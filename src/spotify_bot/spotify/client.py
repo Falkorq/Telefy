@@ -4,24 +4,32 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Protocol
 
 import httpx
 from rapidfuzz import fuzz
 
 from ..models import Track, TrackSource
+from .auth import SpotifyAuthError
 
 API_BASE = "https://api.spotify.com/v1"
 MAX_RETRIES = 5
 LIKED_PAGE_SIZE = 50
 PLAYLIST_PAGE_SIZE = 100
 DURATION_TOLERANCE_MS = 3000
+MIN_FUZZY_SCORE = 90
+MAX_RETRY_AFTER_SECONDS = 60.0
 
-TokenProvider = Callable[[], Awaitable[str]]
+
+class TokenProvider(Protocol):
+    """Callable returning an access token; ``force`` bypasses the cache."""
+
+    async def __call__(self, *, force: bool = False) -> str: ...
+
 
 _WORD_CHARS = re.compile(r"[\W_]+", re.UNICODE)
 _ISRC_CHARS = re.compile(r"[^A-Z0-9]+")
@@ -82,7 +90,26 @@ def _external_isrc(payload: dict[str, Any]) -> str | None:
     return _as_str(external_ids.get("isrc"))
 
 
+def _usable_track(payload: Any) -> dict[str, Any] | None:
+    """Return a playable track object, skipping local/unavailable/episodes."""
+    if not isinstance(payload, dict):
+        return None
+    if payload.get("is_local"):
+        return None
+    track_type = payload.get("type")
+    if track_type is not None and track_type != "track":
+        return None
+    track_id = payload.get("id")
+    if not isinstance(track_id, str) or not track_id:
+        return None
+    return payload
+
+
 def _track_from_json(payload: dict[str, Any]) -> Track:
+    spotify_id = _as_str(payload.get("id"))
+    if spotify_id is None:
+        raise TypeError("Spotify track is missing a non-empty string id")
+
     album = payload.get("album")
     if not isinstance(album, dict):
         album = {}
@@ -104,7 +131,7 @@ def _track_from_json(payload: dict[str, Any]) -> Track:
         external_urls = {}
 
     return Track(
-        spotify_id=str(payload["id"]),
+        spotify_id=spotify_id,
         isrc=_external_isrc(payload),
         title=str(payload.get("name") or ""),
         artist=_artist_name(payload),
@@ -125,21 +152,25 @@ async def _sleep(seconds: float) -> None:
     await asyncio.sleep(seconds)
 
 
+def _capped_delay(seconds: float) -> float:
+    return min(MAX_RETRY_AFTER_SECONDS, max(0.0, seconds))
+
+
 def _retry_after_seconds(response: httpx.Response, fallback: float) -> float:
     raw = response.headers.get("Retry-After")
     if not raw:
-        return fallback
+        return _capped_delay(fallback)
     try:
-        return max(0.0, float(raw))
+        return _capped_delay(float(raw))
     except ValueError:
         pass
     try:
         retry_at = parsedate_to_datetime(raw)
     except (TypeError, ValueError):
-        return fallback
+        return _capped_delay(fallback)
     if retry_at.tzinfo is None:
         retry_at = retry_at.replace(tzinfo=UTC)
-    return max(0.0, (retry_at - datetime.now(UTC)).total_seconds())
+    return _capped_delay((retry_at - datetime.now(UTC)).total_seconds())
 
 
 class SpotifyClient:
@@ -209,8 +240,8 @@ class SpotifyClient:
             for index, item in enumerate(items):
                 if not isinstance(item, dict):
                     continue
-                track_payload = item.get("track")
-                if not isinstance(track_payload, dict):
+                track_payload = _usable_track(item.get("track"))
+                if track_payload is None:
                     continue
                 track = _track_from_json(track_payload)
                 yield TrackSourceItem(
@@ -243,8 +274,8 @@ class SpotifyClient:
             for index, item in enumerate(items):
                 if not isinstance(item, dict):
                     continue
-                track_payload = item.get("track")
-                if not isinstance(track_payload, dict):
+                track_payload = _usable_track(item.get("track"))
+                if track_payload is None:
                     continue
                 track = _track_from_json(track_payload)
                 yield TrackSourceItem(
@@ -309,7 +340,7 @@ class SpotifyClient:
                 best_score = score
                 best = candidate
 
-        if best is None or best_score <= 0:
+        if best is None or best_score < MIN_FUZZY_SCORE:
             return None
         return _track_from_json(best)
 
@@ -329,9 +360,11 @@ class SpotifyClient:
         retries_429 = 0
         retries_5xx = 0
         refreshed = False
+        force_refresh = False
 
         while True:
-            token = await self.token_provider()
+            token = await self.token_provider(force=force_refresh)
+            force_refresh = False
             headers["Authorization"] = f"Bearer {token}"
             response = await self.http.request(method, url, headers=headers, **kwargs)
 
@@ -346,9 +379,15 @@ class SpotifyClient:
                 await _sleep(float(2 ** (retries_5xx - 1)))
                 continue
 
-            if response.status_code == 401 and not refreshed:
-                # The provider owns refresh semantics; ask it for a new token.
+            if response.status_code == 401:
+                if refreshed:
+                    raise SpotifyAuthError(
+                        "Spotify rejected the access token after a forced refresh"
+                    )
+                # A cached token may look fresh locally but be revoked or
+                # expired server-side, so bypass the expiry margin.
                 refreshed = True
+                force_refresh = True
                 continue
 
             response.raise_for_status()

@@ -171,6 +171,41 @@ async def test_ensure_token_reuses_fresh_cached_token(db, settings):
 
 
 @pytest.mark.asyncio
+async def test_ensure_token_force_refreshes_fresh_cached_token(
+    db, settings, respx_mock
+):
+    await db.set_auth(
+        TOKENS_KEY,
+        json.dumps(
+            {
+                "access_token": "cached",
+                "refresh_token": "r1",
+                "expires_at": time.time() + 3600,
+            }
+        ),
+    )
+    route = respx_mock.post(TOKEN_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "access_token": "forced",
+                "refresh_token": "r2",
+                "expires_in": 3600,
+            },
+        )
+    )
+
+    async with httpx.AsyncClient() as http:
+        auth = SpotifyAuth(db, settings, http)
+        assert await auth.ensure_token(force=True) == "forced"
+
+    assert len(route.calls) == 1
+    payload = json.loads(await db.get_auth(TOKENS_KEY))
+    assert payload["access_token"] == "forced"
+    assert payload["refresh_token"] == "r2"
+
+
+@pytest.mark.asyncio
 async def test_ensure_token_refreshes_inside_margin_and_keeps_refresh_token(
     db, settings, respx_mock
 ):
