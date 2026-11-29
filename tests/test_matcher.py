@@ -65,7 +65,7 @@ def test_normalized_matches_multi_artist_intersection(track, audio_file):
 
 
 def test_fuzzy_match_within_duration(track, audio_file):
-    file = replace(audio_file, isrc=None, title=f"{track.title} (Live)")
+    file = replace(audio_file, isrc=None, title="The Less I Know Better")
 
     result = match_file(track, file)
 
@@ -81,7 +81,7 @@ def test_fuzzy_requires_duration(track, audio_file):
     file = replace(
         audio_file,
         isrc=None,
-        title=f"{track.title} (Live)",
+        title="The Less I Know Better",
         duration_s=(track.duration_ms or 0) / 1000 + 4,
     )
 
@@ -89,7 +89,7 @@ def test_fuzzy_requires_duration(track, audio_file):
 
 
 def test_fuzzy_requires_file_duration(track, audio_file):
-    file = replace(audio_file, isrc=None, title=f"{track.title} (Live)", duration_s=None)
+    file = replace(audio_file, isrc=None, title="The Less I Know Better", duration_s=None)
 
     assert match_file(track, file) is None
 
@@ -105,6 +105,36 @@ def test_fuzzy_rejects_low_score(track, audio_file):
     assert match_file(track, file) is None
 
 
+@pytest.mark.parametrize(
+    "version",
+    ["Live", "Acoustic", "Extended", "Remix", "Instrumental"],
+)
+def test_version_token_rejects_other_version(track, audio_file, version):
+    file = replace(audio_file, isrc=None, title=f"{track.title} ({version})")
+
+    assert match_file(track, file) is None
+
+
+def test_version_token_allows_same_version(track, audio_file):
+    track = replace(track, isrc=None, title=f"{track.title} (Live)")
+    file = replace(audio_file, isrc=None, title=f"{audio_file.title} (Live)")
+
+    result = match_file(track, file)
+
+    assert result is not None
+    assert result.step is MatchStep.NORMALIZED
+
+
+def test_isrc_remains_authoritative_over_version_guard(track, audio_file):
+    track = replace(track, title=f"{track.title} (Live)")
+    file = replace(audio_file, title=track.title.removesuffix(" (Live)"))
+
+    result = match_file(track, file)
+
+    assert result is not None
+    assert result.step is MatchStep.ISRC
+
+
 def test_file_without_metadata_does_not_match(track):
     file = AudioFile(path=Path("empty.mp3"))
 
@@ -116,7 +146,7 @@ def test_best_match_prefers_stronger_step(track, audio_file, tmp_path):
         audio_file,
         path=tmp_path / "a-fuzzy.mp3",
         isrc=None,
-        title=f"{track.title} (Live)",
+        title="The Less I Know Better",
     )
     normalized = replace(
         audio_file,

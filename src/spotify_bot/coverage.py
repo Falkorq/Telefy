@@ -130,7 +130,7 @@ def format_coverage(report: CoverageReport) -> str:
     lines = [
         f"Spotify tracks: {report.total}",
         (
-            f"Covered: {report.covered} ({report.percent:.1f}%)  "
+            f"Covered: {report.covered} ({_display_percent(report)}%)  "
             f"target: {report.target}% \u2014 {status}"
         ),
         f"  ISRC: {report.by_step.get(MatchStep.ISRC, 0)}",
@@ -226,3 +226,11 @@ def _format_score(value: float | None) -> str:
 
 def _format_diff(value: float | None) -> str:
     return "" if value is None else f"{value:.3f}"
+
+
+def _display_percent(report: CoverageReport) -> str:
+    """Truncate (never round up) the displayed percentage to one decimal."""
+    if report.total <= 0:
+        return "0.0"
+    tenths = report.covered * 1000 // report.total
+    return f"{tenths // 10}.{tenths % 10}"

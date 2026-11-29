@@ -24,6 +24,13 @@ def test_normalize_keeps_version_words():
     assert normalize_text("Song (Extended Mix)") == "song extended mix"
 
 
+def test_normalize_keeps_version_words_inside_noisy_groups():
+    assert normalize_text("Song (Live Remastered)") == "song live"
+    assert normalize_text("Song (Acoustic Remastered)") == "song acoustic"
+    assert normalize_text("Song (Extended Remaster)") == "song extended"
+    assert normalize_text("Song (Live feat. X)") == "song live"
+
+
 def test_normalize_handles_featuring_variants():
     assert normalize_text("A ft. B - Song") == "a song"
     assert normalize_text("A featuring B — Song") == "a song"

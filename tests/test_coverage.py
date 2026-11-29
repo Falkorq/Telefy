@@ -1,6 +1,7 @@
 """Unit tests for library coverage and missing-track reporting."""
 
 import csv
+import re
 from dataclasses import replace
 
 import pytest
@@ -58,7 +59,7 @@ async def test_coverage_breakdown(db, track, audio_file, tmp_path):
         AudioFile(
             path=tmp_path / "two.mp3",
             isrc=None,
-            title=f"{fuzzy_track.title} (Live)",
+            title=f"{fuzzy_track.title} (Official Audio)",
             artist=fuzzy_track.artist,
             duration_s=180.0,
             codec="mp3",
@@ -191,6 +192,25 @@ def test_format_coverage_marks_met_target():
     assert "Covered: 9 (90.0%)" in text
     assert "OK" in text
     assert "Top missing:" not in text
+
+
+def test_format_coverage_truncates_near_target_percentage():
+    report = CoverageReport(
+        total=133,
+        covered=113,
+        by_step={step: 0 for step in MatchStep},
+        posted=0,
+        missing=[],
+        target=85,
+    )
+
+    text = format_coverage(report)
+    match = re.search(r"Covered: 113 \(([\d.]+)%\)", text)
+
+    assert match is not None
+    assert float(match.group(1)) < 85.0
+    assert "Covered: 113 (84.9%)" in text
+    assert "NOT MET" in text
 
 
 def test_write_missing_csv(tmp_path):

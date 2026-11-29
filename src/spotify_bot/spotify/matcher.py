@@ -19,6 +19,13 @@ _ARTIST_SEPARATOR = re.compile(
     r"\s*(?:,|&|;|/|\b(?:feat|ft|featuring)\b\.?)\s*",
     re.IGNORECASE,
 )
+_VERSION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("live", re.compile(r"\blive\b")),
+    ("acoustic", re.compile(r"\bacoustic\b")),
+    ("extended", re.compile(r"\bextended\b")),
+    ("remix", re.compile(r"\b(?:remix|remixed|rmx)\b")),
+    ("instrumental", re.compile(r"\binstrumental\b")),
+)
 
 
 class MatchStep(Enum):
@@ -44,6 +51,11 @@ def match_file(track: Track, file: AudioFile) -> MatchResult | None:
     file_isrc = normalize_isrc(file.isrc)
     if track_isrc and file_isrc and track_isrc == file_isrc:
         return MatchResult(MatchStep.ISRC, 100.0, duration_diff, file)
+
+    # A studio track must not be covered by a live/acoustic/remix file (or
+    # vice versa) just because the fuzzy score is high.
+    if _version_tokens(track.title) != _version_tokens(file.title or ""):
+        return None
 
     if _normalized_metadata_equal(track, file):
         return MatchResult(MatchStep.NORMALIZED, 100.0, duration_diff, file)
@@ -94,6 +106,13 @@ def _normalized_metadata_equal(track: Track, file: AudioFile) -> bool:
     if not title or title != file_title:
         return False
     return bool(_artist_aliases(track.artist) & _artist_aliases(file.artist or ""))
+
+
+def _version_tokens(title: str) -> frozenset[str]:
+    normalized = normalize_text(title)
+    return frozenset(
+        name for name, pattern in _VERSION_PATTERNS if pattern.search(normalized)
+    )
 
 
 def _artist_aliases(artist: str) -> set[str]:

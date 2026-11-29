@@ -15,11 +15,6 @@ from unidecode import unidecode
 
 # Bracketed groups, e.g. "(Radio Edit)" or "[Remastered 2011]".
 _BRACKETED_GROUP = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
-# Noise markers that make a whole bracketed group disposable.
-_NOISE_IN_GROUP = re.compile(
-    r"\b(?:feat|ft|featuring|remaster(?:ed)?|radio\s+edit)\b",
-    re.IGNORECASE,
-)
 # "feat. X" / "ft. X" up to the next separator or bracket. The featured artist
 # is not part of the track identity, so the whole segment is dropped.
 _FEATURED_ARTIST = re.compile(
@@ -36,19 +31,27 @@ _PUNCTUATION = re.compile(r"[^\w\s]", re.UNICODE)
 _ISRC_KEYS = frozenset({"tsrc", "isrc"})
 
 
+def _strip_noise(text: str) -> str:
+    """Remove featured artists, remaster markers and radio edits."""
+    text = _FEATURED_ARTIST.sub(" ", text)
+    text = _REMASTER.sub(" ", text)
+    return _RADIO_EDIT.sub(" ", text)
+
+
 def normalize_text(value: str) -> str:
     """Return a comparison key for an artist, title or combined string."""
     text = unidecode(value).lower()
 
-    def _drop_noise_group(match: re.Match[str]) -> str:
-        if _NOISE_IN_GROUP.search(match.group(0)):
+    def _clean_group(match: re.Match[str]) -> str:
+        # Strip noise inside the group but keep meaningful version words:
+        # "(Live Remastered)" -> "live", "(Radio Edit)" -> "".
+        inner = _strip_noise(match.group(0)[1:-1]).strip()
+        if not _PUNCTUATION.sub("", inner).strip():
             return " "
-        return match.group(0)
+        return f" {inner} "
 
-    text = _BRACKETED_GROUP.sub(_drop_noise_group, text)
-    text = _FEATURED_ARTIST.sub(" ", text)
-    text = _REMASTER.sub(" ", text)
-    text = _RADIO_EDIT.sub(" ", text)
+    text = _BRACKETED_GROUP.sub(_clean_group, text)
+    text = _strip_noise(text)
     text = _APOSTROPHES.sub("", text)
     text = _PUNCTUATION.sub(" ", text)
     return " ".join(text.split())
