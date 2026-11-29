@@ -29,6 +29,30 @@ Telefy is a self-hosted Spotify → Telegram publisher.
 - **It looks like the reference.** A white Material You surface, periwinkle
   blobs, mint panel, eight metadata chips, Inter + Material Symbols, rendered
   offline at 1440×1080 (4:3).
+- **It has a real owner panel.** DM the same bot, paste a playlist link, toggle
+  Liked Songs, sync, inspect coverage or pause publication from a rich-message
+  dashboard with premium emoji.
+
+## Owner control panel
+
+Open the bot DM and send `/start` (or `/panel`). The panel is owner-only and
+uses Telegram's rich messages: tables, `<tg-button>` actions and custom emoji
+from the `TgAndroidIcons` set (with an ordinary-emoji fallback).
+
+- **Paste a playlist link** (`open.spotify.com/playlist/...` or
+  `spotify:playlist:...`): Telefy stores it, backfills its existing tracks, then
+  keeps tracking additions.
+- **Liked Songs** toggle: enabling backfills current likes; new likes are
+  tracked afterwards.
+- **Sync now**, **Coverage**, **Settings**, **Pause/Resume**.
+- Each playlist has enable/disable and remove buttons; removing never deletes
+  already published posts.
+- Test/prod mode is shown, not toggled from the panel; switching still requires
+  `PROD_ENABLED=true` + restart, so a stray tap cannot post to prod.
+
+Rich messages need the current Bot API and the local Bot API server from the
+compose stack. If the server rejects them, the panel falls back to plain text +
+inline buttons.
 
 ## Architecture
 
@@ -118,6 +142,7 @@ server (`aiogram/telegram-bot-api`) with a shared read-only volume.
 | `bot doctor` | Check env, dirs, fonts, ffmpeg, yt-dlp, DB, channel admin, disk |
 | `bot backup` | SQLite online backup |
 | `bot run` | Long polling + scheduler + health |
+| `/start`, `/panel` in DM | Owner rich dashboard (playlists, likes, sync, pause) |
 
 Run from an activated `.venv`:
 
@@ -165,8 +190,8 @@ transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
 
 ```text
 ruff check .        clean
-mypy .              clean (44 source files)
-pytest -q           433 passed, 4 skipped
+mypy .              clean (50 source files)
+pytest -q           519 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 
@@ -177,6 +202,7 @@ preview PNGs.
 ## Docs
 
 - [Design](docs/superpowers/specs/2026-11-29-spotify-bot-design.md)
+- [Control bot design](docs/superpowers/specs/2026-11-29-telefy-control-bot-design.md)
 - [Decisions](docs/DECISIONS.md)
 - [Plan](docs/superpowers/plans/2026-11-29-spotify-bot.md)
 - [Roadmap](docs/ROADMAP.md)
@@ -185,10 +211,10 @@ preview PNGs.
 
 ## Status
 
-The v3 implementation is complete and green on automated gates. Live
+v3 + the owner control panel are complete and green on automated gates. Live
 Telegram/Spotify/Docker gates require real credentials, a test channel, and a
-VPS; they are intentionally not represented as passed. The owner control bot
-with rich messages is the next feature.
+VPS; they are intentionally not represented as passed. Rich-message rendering
+and `TgAndroidIcons` need a live Bot API session for final visual QA.
 
 ## License
 

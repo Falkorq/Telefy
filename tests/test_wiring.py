@@ -459,9 +459,15 @@ async def test_build_runtime_wires_all_services(settings: Settings) -> None:
         assert runtime.scheduler.health is runtime.health
         assert runtime.manual.db is database
         assert runtime.queue.db is database
+        assert runtime.control_handlers is not None
+        assert runtime.emoji is not None
         assert any(
             handler.callback.__name__ == "on_channel_post"
             for handler in runtime.dispatcher.channel_post.handlers
+        )
+        assert any(
+            handler.callback.__name__ == "on_start"
+            for handler in runtime.dispatcher.message.handlers
         )
     finally:
         await bot.session.close()
@@ -538,10 +544,15 @@ async def test_run_bot_recovers_before_first_poll(
         async def cleanup(self) -> None:
             events.append("health.cleanup")
 
+    async def noop() -> None:
+        return None
+
     runtime = SimpleNamespace(
         scheduler=FakeScheduler(),
         health=health,
         dispatcher=FakeDispatcher(),
+        control=SimpleNamespace(bootstrap=noop),
+        emoji=SimpleNamespace(load=noop),
     )
 
     async def fake_startup_checks(*args: Any, **kwargs: Any) -> None:

@@ -74,6 +74,9 @@ class Scheduler:
 
     async def publish_tick(self) -> None:
         self._touch()
+        if await self.db.get_state("control:paused", "0") == "1":
+            self.health.last_error = None
+            return
         try:
             await self._publish_due_job()
         except Exception as exc:  # noqa: BLE001 - one bad tick must not kill APScheduler

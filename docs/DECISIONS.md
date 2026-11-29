@@ -94,6 +94,18 @@ Coverage считается по строкам `files` с `matched_spotify_id`,
 
 Под обложкой: год, длительность, `explicit` (если true), качество (`AAC 320`/`MP3 320` из `files`). Справа под артистом: тип альбома, `трек N`, `N треков`, `диск N`. Текст 26 px, иконка 26 px, паддинги 18/8, gap 10. Нет данных — чип не рисуется, ряд перестраивается. `диск N` можно скрыть конфигом для синглов.
 
+## D-024. Dynamic collections
+
+Playlists and liked songs live in SQLite `collections`; `PLAYLIST_IDS` seeds only once. Any new source backfills its current tracks, then new tracks are steady. Disabled collections are not polled; removing a playlist disables it and never deletes published posts.
+
+## D-025. Owner panel in the same bot
+
+`/start` / `/panel` in the owner DM opens the control panel. It can add playlists by link, toggle liked, sync, show coverage, pause publication, and enable/remove playlists. Prod/test is displayed, not toggled from the panel; `PROD_ENABLED` + restart remains the safety gate.
+
+## D-026. Rich messages and premium emoji
+
+Use Bot API `sendRichMessage` (aiogram `send_rich_message`) for the panel, with `<tg-button>` actions and `<tg-emoji>` from `TgAndroidIcons`. Resolve IDs at runtime via `getStickerSet`; fall back to ordinary emoji and plain text + inline keyboard if rich messages are rejected.
+
 ## Открытые (СТОП)
 
 - `СТОП:` Spotify app credentials и redirect URI.

@@ -8,7 +8,7 @@
 
 - `ruff check .` — clean.
 - `mypy .` — clean (44 source files).
-- `pytest -q` — **433 passed, 4 skipped**.
+- `pytest -q` — **519 passed, 4 skipped**.
 - `python -m spotify_bot render --dry-run --out STATE/preview` — 3 PNG, проверены 1440×1080.
 - `scripts/gates.ps1` / `scripts/gates.sh` — exit 0 (из активированного `.venv`).
 
@@ -32,6 +32,16 @@ source .venv/bin/activate
 bash scripts/gates.sh
 ```
 
+## Control panel
+
+- Same Telefy bot, owner-only DM; `/start` / `/panel`.
+- Dynamic `collections` table (liked + playlist), `backfill_pending`.
+- Playlist link → stored + backfilled; new tracks tracked; liked toggle; sync;
+  coverage; pause; per-playlist enable/remove.
+- Rich `sendRichMessage` dashboard with `<tg-button>` actions and premium emoji
+  from `TgAndroidIcons`; fallback to plain text + inline keyboard.
+- `PROD_ENABLED` remains a restart/env decision; the panel only shows it.
+
 ## Что не прогнано (честно)
 
 - **Живой тест-канал:** не прогнан — нет реальных `TG_BOT_TOKEN`/каналов.
@@ -45,6 +55,8 @@ bash scripts/gates.sh
 - **FLAC-транскод:** проверен синтетическим fixture; реальный FLAC — в live
   чеклисте.
 - **Прод:** `PROD_ENABLED=false`; отмашки/постинга не было.
+- **Rich-панель:** проверена unit/integration-тестами с fake Bot API; живой
+  рендер rich messages и premium emoji — в live-чеклисте.
 
 ## Следующие шаги
 
@@ -66,6 +78,8 @@ bash scripts/gates.sh
 - **Task 9: `await ensure_playable_audio`, финальный файл в `INBOX`/`files`.** Цена — план/тесты пришлось синхронизировать.
 - **Streamrip только через `STREAMRIP_CONFIG`.** Env-креды Tidal/Qobuz/Deezer не используются; цена — env-only настройка не работает, Tidal требует `rip config`.
 - **Local Bot API — `aiogram/telegram-bot-api:latest`, uid/gid 101, read-only volume.** Цена — Docker runtime здесь не проверен.
+- **Control panel — тот же бот, owner DM; rich messages с fallback.** Цена — rich-render проверен только фейками, не живым Bot API.
+- **Динамические collections: DB authoritative, env seed один раз; новое — backfill, дальше steady.** Цена — удалённый плейлист остаётся выключенной строкой, не удаляется из истории.
 
 ## Известные остаточные окна
 

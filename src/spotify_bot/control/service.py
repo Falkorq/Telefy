@@ -40,7 +40,7 @@ class CollectionService:
 
     async def dashboard(self, channel_id: int) -> DashboardData:
         await self.bootstrap()
-        collections = tuple(await self.db.list_collections(enabled_only=True))
+        collections = tuple(await self.db.list_collections(enabled_only=False))
         paused = await self.db.get_state(PAUSED_STATE_KEY, "0") == "1"
         return DashboardData(
             collections=collections,

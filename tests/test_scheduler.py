@@ -252,6 +252,15 @@ async def test_steady_waits_for_backfill_drain(
 
 
 @pytest.mark.asyncio
+async def test_pause_blocks_publish_tick(
+    db: Database, scheduler: Scheduler, publish: FakePublish
+) -> None:
+    await db.set_state("control:paused", "1")
+    await scheduler.publish_tick()
+    assert publish.calls == 0
+
+
+@pytest.mark.asyncio
 async def test_publish_tick_touches_health(
     db: Database,
     scheduler: Scheduler,

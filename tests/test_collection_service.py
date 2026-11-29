@@ -225,7 +225,8 @@ async def test_dashboard_and_pause(db: Database, settings: Settings) -> None:
     assert dashboard.paused is False
     assert dashboard.posted == 1
     assert dashboard.total_tracks == 1
-    assert [item.id for item in dashboard.collections] == ["liked"]
+    assert [item.id for item in dashboard.collections] == ["liked", "pl-off"]
+    assert dashboard.collections[1].enabled is False
 
     await service.set_paused(True)
 

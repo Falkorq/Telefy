@@ -21,6 +21,7 @@ from ..audio.providers.base import AUDIO_EXTENSIONS
 from ..audio.service import AudioAcquirer
 from ..card.render import render_card
 from ..config import Settings
+from ..control.service import CollectionService
 from ..db import Database
 from ..logging import setup_logging
 from ..models import Track
@@ -30,7 +31,10 @@ from ..scheduler import Scheduler
 from ..spotify.auth import SpotifyAuth
 from ..spotify.client import SpotifyClient
 from ..spotify.poll import SpotifyPoller
+from .control import ControlHandlers, register_control_handlers
+from .control_panel import PanelRenderer
 from .download import TelegramFileDownloader
+from .emoji import EmojiResolver
 from .health import HealthState, create_health_app
 from .links import CAPTION_MARKER, fetch_platform_links
 from .manual import IngestRequest, ManualIngest, extract_spotify_track_id
@@ -300,6 +304,9 @@ class BotRuntime:
     scheduler: Scheduler
     health: HealthState
     manual: ManualIngest
+    control: CollectionService
+    control_handlers: ControlHandlers
+    emoji: EmojiResolver
     dispatcher: Dispatcher
 
 
@@ -327,7 +334,13 @@ def build_runtime(
     scheduler = Scheduler(db, queue, publish, poller, settings, health)
     downloader = TelegramFileDownloader(bot, settings)
     manual = ManualIngest(db, settings, client, downloader, queue, sender)
+    control = CollectionService(db, settings, client, poller)
+    emoji = EmojiResolver(bot)
+    renderer = PanelRenderer(emoji, settings)
     dispatcher = create_dispatcher(settings, manual)
+    control_handlers = register_control_handlers(
+        dispatcher, control, settings, renderer, emoji
+    )
     return BotRuntime(
         bot=bot,
         http=http,
@@ -339,6 +352,9 @@ def build_runtime(
         scheduler=scheduler,
         health=health,
         manual=manual,
+        control=control,
+        control_handlers=control_handlers,
+        emoji=emoji,
         dispatcher=dispatcher,
     )
 
@@ -367,6 +383,8 @@ async def _run_bot(settings: Settings) -> None:
         runtime = build_runtime(settings, db, http, bot, sender)
         scheduler = runtime.scheduler
 
+        await runtime.control.bootstrap()
+        await runtime.emoji.load()
         await _startup_checks(bot, settings, sender)
         # Recover crash state (processing jobs, orphan photos, stale ingests)
         # explicitly before the first poll/publish; the APScheduler one-shot is
