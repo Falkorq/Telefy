@@ -50,6 +50,9 @@ def normalize_text(value: str) -> str:
             return " "
         return f" {inner} "
 
+    # Strip unbracketed featured artists before touching groups: the brackets
+    # must still be present so "feat. X (Live)" cannot swallow "(Live)".
+    text = _FEATURED_ARTIST.sub(" ", text)
     text = _BRACKETED_GROUP.sub(_clean_group, text)
     text = _strip_noise(text)
     text = _APOSTROPHES.sub("", text)

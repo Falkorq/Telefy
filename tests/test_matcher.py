@@ -125,6 +125,12 @@ def test_version_token_allows_same_version(track, audio_file):
     assert result.step is MatchStep.NORMALIZED
 
 
+def test_unbracketed_feat_does_not_hide_live_version(track, audio_file):
+    file = replace(audio_file, isrc=None, title=f"{track.title} feat. X (Live)")
+
+    assert match_file(track, file) is None
+
+
 def test_isrc_remains_authoritative_over_version_guard(track, audio_file):
     track = replace(track, title=f"{track.title} (Live)")
     file = replace(audio_file, title=track.title.removesuffix(" (Live)"))
