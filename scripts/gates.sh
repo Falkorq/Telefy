@@ -7,33 +7,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-required_config=(
-    TG_BOT_TOKEN
-    TG_CHANNEL_ID
-    TG_TEST_CHANNEL_ID
-    TG_OWNER_ID
-    SPOTIFY_CLIENT_ID
-    SPOTIFY_CLIENT_SECRET
-)
-
-# `bot render` builds Settings and needs the same configuration as the bot.
-# Accept either a populated .env (local development) or the same variables
-# injected by the environment (for example `docker compose run`).
-if [[ ! -f .env ]]; then
-    missing=()
-    for name in "${required_config[@]}"; do
-        if [[ -z "${!name:-}" ]]; then
-            missing+=("$name")
-        fi
-    done
-    if (( ${#missing[@]} > 0 )); then
-        echo "error: .env is missing and required settings are not set: ${missing[*]}" >&2
-        echo "Copy .env.example to .env and fill it (never commit .env)." >&2
-        exit 1
-    fi
-    echo "note: .env not found; using populated environment variables."
-fi
-
 run_gate() {
     local label="$1"
     shift
@@ -47,23 +20,36 @@ run_gate() {
     fi
 }
 
+# Validate all six required settings even when .env exists: a copied
+# .env.example has empty values and must fail clearly here.
+run_gate "config preflight" python scripts/gates_preflight.py
+
+# .env.example carries Docker paths (/data/inbox, /data/state, /app/FONTS)
+# that do not exist on a development host. When this checkout has FONTS/,
+# point the gates at the local directories instead. Environment variables
+# take precedence over .env in Settings.
+host_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -w "$1"
+    else
+        printf '%s' "$1"
+    fi
+}
+if [[ -d "$ROOT/FONTS" ]]; then
+    export INBOX_DIR="$(host_path "$ROOT/INBOX")"
+    export STATE_DIR="$(host_path "$ROOT/STATE")"
+    export FONTS_DIR="$(host_path "$ROOT/FONTS")"
+fi
+
+# Stale cards must never let the gate pass on unverified output.
+rm -f STATE/preview/*.png
+
 run_gate "ruff check ." ruff check .
 run_gate "mypy ." mypy .
 run_gate "pytest -q" pytest -q
 run_gate "render --dry-run" \
     python -m spotify_bot render --dry-run --out STATE/preview
-
-expected_cards=(
-    card-01-normal.png
-    card-02-long-title.png
-    card-03-no-cover.png
-)
-for card in "${expected_cards[@]}"; do
-    if [[ ! -f "STATE/preview/$card" ]]; then
-        echo "GATE FAILED: render did not produce STATE/preview/$card" >&2
-        exit 1
-    fi
-done
-echo "preview cards: 3 PNG in STATE/preview"
+run_gate "verify preview cards" \
+    python scripts/gates_check_previews.py STATE/preview
 
 echo "All automated gates passed."

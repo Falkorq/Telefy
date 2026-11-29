@@ -7,39 +7,6 @@ Set-StrictMode -Version Latest
 $Root = Split-Path -Parent $PSScriptRoot
 Set-Location $Root
 
-$RequiredConfig = @(
-    "TG_BOT_TOKEN",
-    "TG_CHANNEL_ID",
-    "TG_TEST_CHANNEL_ID",
-    "TG_OWNER_ID",
-    "SPOTIFY_CLIENT_ID",
-    "SPOTIFY_CLIENT_SECRET"
-)
-
-# `bot render` builds Settings and needs the same configuration as the bot.
-# Accept either a populated .env (local development) or the same variables
-# injected by the environment (for example `docker compose run`).
-if (-not (Test-Path -LiteralPath ".env" -PathType Leaf)) {
-    $Missing = @(
-        $RequiredConfig | Where-Object {
-            [string]::IsNullOrWhiteSpace(
-                [Environment]::GetEnvironmentVariable($_)
-            )
-        }
-    )
-    if ($Missing.Count -gt 0) {
-        Write-Host (
-            "error: .env is missing and required settings are not set: " +
-            ($Missing -join ", ")
-        ) -ForegroundColor Red
-        Write-Host (
-            "Copy .env.example to .env and fill it (never commit .env)."
-        ) -ForegroundColor Red
-        exit 1
-    }
-    Write-Host "note: .env not found; using populated environment variables."
-}
-
 function Invoke-Gate {
     param(
         [Parameter(Mandatory = $true)][string]$Label,
@@ -55,29 +22,35 @@ function Invoke-Gate {
     }
 }
 
+# Validate all six required settings even when .env exists: a copied
+# .env.example has empty values and must fail clearly here.
+Invoke-Gate "config preflight" { python scripts/gates_preflight.py }
+
+# .env.example carries Docker paths (/data/inbox, /data/state, /app/FONTS)
+# that do not exist on a development host. When this checkout has FONTS/,
+# point the gates at the local directories instead. Environment variables
+# take precedence over .env in Settings.
+if (Test-Path -LiteralPath (Join-Path $Root "FONTS") -PathType Container) {
+    $env:INBOX_DIR = Join-Path $Root "INBOX"
+    $env:STATE_DIR = Join-Path $Root "STATE"
+    $env:FONTS_DIR = Join-Path $Root "FONTS"
+}
+
+# Stale cards must never let the gate pass on unverified output.
+$Preview = Join-Path $Root "STATE/preview"
+if (Test-Path -LiteralPath $Preview -PathType Container) {
+    Get-ChildItem -LiteralPath $Preview -Filter "*.png" -File |
+        Remove-Item -Force
+}
+
 Invoke-Gate "ruff check ." { ruff check . }
 Invoke-Gate "mypy ." { mypy . }
 Invoke-Gate "pytest -q" { pytest -q }
 Invoke-Gate "render --dry-run" {
     python -m spotify_bot render --dry-run --out STATE/preview
 }
-
-$ExpectedCards = @(
-    "card-01-normal.png",
-    "card-02-long-title.png",
-    "card-03-no-cover.png"
-)
-$MissingCards = @(
-    $ExpectedCards | Where-Object {
-        -not (Test-Path -LiteralPath (Join-Path "STATE/preview" $_))
-    }
-)
-if ($MissingCards.Count -gt 0) {
-    Write-Host (
-        "GATE FAILED: render did not produce: " + ($MissingCards -join ", ")
-    ) -ForegroundColor Red
-    exit 1
+Invoke-Gate "verify preview cards" {
+    python scripts/gates_check_previews.py STATE/preview
 }
-Write-Host "preview cards: 3 PNG in STATE/preview"
 
 Write-Host "All automated gates passed."

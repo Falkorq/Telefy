@@ -69,12 +69,21 @@ LIKED_TRACK = {
 class FakeTelegram:
     """AsyncMock Telegram bot that records the publication calls in order."""
 
-    def __init__(self, *, photo_message_id: int = 10, audio_message_id: int = 11) -> None:
+    def __init__(
+        self,
+        *,
+        photo_message_id: int = 10,
+        audio_message_id: int = 11,
+        db: Database | None = None,
+    ) -> None:
         self.calls: list[str] = []
         self.attempts: list[str] = []
         self.deleted: list[tuple[int, int]] = []
         self.dms: list[str] = []
+        self.thumbnail_sizes: list[tuple[int, int]] = []
+        self.orphan_state_at_failure: dict[str, str] = {}
         self.fail_on: str | None = None
+        self._db = db
         self._photo_message_id = photo_message_id
         self._audio_message_id = audio_message_id
         self.send_photo = AsyncMock(side_effect=self._send_photo)
@@ -87,9 +96,18 @@ class FakeTelegram:
         self.calls.append("send_photo")
         return SimpleNamespace(message_id=self._photo_message_id)
 
-    async def _send_audio(self, **_: Any) -> SimpleNamespace:
+    async def _send_audio(self, **kwargs: Any) -> SimpleNamespace:
         self.attempts.append("send_audio")
+        thumbnail = kwargs.get("thumbnail")
+        if thumbnail is not None:
+            with Image.open(thumbnail.path) as image:
+                self.thumbnail_sizes.append(image.size)
         if self.fail_on == "send_audio":
+            if self._db is not None:
+                rows = await self._db.fetch_all(
+                    "SELECT key, value FROM runtime_state WHERE key LIKE 'orphan_photo:%'"
+                )
+                self.orphan_state_at_failure = {str(row["key"]): str(row["value"]) for row in rows}
             raise RuntimeError("telegram send_audio failed")
         self.calls.append("send_audio")
         return SimpleNamespace(message_id=self._audio_message_id)
@@ -224,7 +242,7 @@ async def pipeline(pipeline_settings: Settings, spotify_api: None) -> AsyncItera
     source = pipeline_settings.inbox_dir / "fixture-drop.mp3"
     shutil.copyfile(FIXTURES / "sample.mp3", source)
     provider = FixtureAudioProvider(source)
-    bot = FakeTelegram()
+    bot = FakeTelegram(db=db)
     try:
         async with httpx.AsyncClient() as http:
             yield build_pipeline(db, pipeline_settings, http, provider, bot)
@@ -312,6 +330,7 @@ async def test_full_pipeline_poll_to_post(pipeline: Pipeline) -> None:
     assert audio_call["duration"] == 1
     assert audio_call["reply_parameters"].message_id == 10
     assert audio_call["thumbnail"] is not None
+    assert pipeline.bot.thumbnail_sizes == [(320, 320)]
 
     cover_cache = pipeline.settings.state_dir / "cache" / "covers" / f"{TRACK_ID}.jpg"
     assert cover_cache.is_file()
@@ -364,7 +383,7 @@ async def test_restart_does_not_duplicate_post_or_job(pipeline: Pipeline) -> Non
     reopened = Database(pipeline.settings.db_path)
     await reopened.connect()
     await reopened.migrate()
-    bot = FakeTelegram()
+    bot = FakeTelegram(db=reopened)
     try:
         async with httpx.AsyncClient() as http:
             restarted = build_pipeline(reopened, pipeline.settings, http, pipeline.provider, bot)
@@ -389,6 +408,10 @@ async def test_restart_does_not_duplicate_post_or_job(pipeline: Pipeline) -> Non
             assert duplicate == post
             assert bot.calls == []
             assert await reopened.scalar("SELECT COUNT(*) FROM posts") == 1
+            assert (
+                await reopened.scalar("SELECT status FROM jobs WHERE id=?", (stale.id,)) == "done"
+            )
+            assert await restarted.queue.claim(TEST_CHANNEL) is None
     finally:
         await reopened.close()
 
@@ -429,6 +452,7 @@ async def test_failure_preserves_raw_post_and_cleans_orphan(
         await pipeline.publish.publish_job(job)
 
     assert pipeline.bot.attempts == ["send_audio"]
+    assert pipeline.bot.orphan_state_at_failure == {f"orphan_photo:{job.id}": f"{TEST_CHANNEL}:10"}
     assert (TEST_CHANNEL, RAW_MESSAGE_ID) not in pipeline.bot.deleted
     assert (TEST_CHANNEL, 10) in pipeline.bot.deleted
     assert await pipeline.db.get_state(f"orphan_photo:{job.id}") is None
