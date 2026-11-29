@@ -112,6 +112,21 @@ class Scheduler:
         else:
             self.health.last_error = None
 
+    async def startup_recovery(self) -> None:
+        """Recover a previous crash before the first poll/publish.
+
+        At startup there is no other publisher, so every ``processing`` job is
+        stale. Orphan photos from a crash after ``sendPhoto`` are removed and
+        queued manual ingests with no job are reconciled.
+        """
+        await self.db.execute(
+            "UPDATE jobs SET status='pending', updated_at=? "
+            "WHERE status='processing'",
+            (self._iso(self._now()),),
+        )
+        await self._cleanup_orphan_photos()
+        await self.reconcile_manual_ingests()
+
     async def reconcile_manual_ingests(self) -> int:
         """Fail stale ``queued`` ingests that never produced a job.
 
@@ -198,13 +213,13 @@ class Scheduler:
             id="cleanup_tick",
             **common,
         )
-        # Reconcile manual drops left behind by a crash between the ingest row
-        # and the job insert. A date trigger runs it once, just after startup.
+        # Recover before the first publish tick. Task 10 can also await
+        # ``startup_recovery()`` explicitly before polling.
         scheduler.add_job(
-            self.reconcile_manual_ingests,
+            self.startup_recovery,
             "date",
             run_date=datetime.now(UTC),
-            id="reconcile_manual",
+            id="startup_recovery",
             **common,
         )
         scheduler.start()
@@ -226,7 +241,7 @@ class Scheduler:
 
         job = await self.queue.claim(self.channel_id, kind="manual")
         if job is not None:
-            await self.publish.publish_job(job)
+            await self._publish_one(job)
             return
 
         if self._cadence_ready(
@@ -236,8 +251,8 @@ class Scheduler:
         ):
             job = await self.queue.claim(self.channel_id, kind="backfill")
             if job is not None:
-                await self.publish.publish_job(job)
-                await self._set_last("last_backfill_at", now)
+                if await self._publish_one(job):
+                    await self._set_last("last_backfill_at", now)
                 return
 
         # The initial archive must drain before steady posts start.
@@ -250,9 +265,21 @@ class Scheduler:
             self.settings.steady_interval_h * 3600,
         ):
             job = await self.queue.claim(self.channel_id, kind="steady")
-            if job is not None:
-                await self.publish.publish_job(job)
+            if job is not None and await self._publish_one(job):
                 await self._set_last("last_steady_at", now)
+
+    async def _publish_one(self, job: Job) -> bool:
+        """Publish one job; job-level failures are not scheduler failures."""
+        try:
+            await self.publish.publish_job(job)
+        except Exception:
+            logger.warning(
+                "publish job %s failed; PublishService logged and notified",
+                job.id,
+                exc_info=True,
+            )
+            return False
+        return True
 
     async def _poll_once(self) -> None:
         try:
@@ -322,8 +349,30 @@ class Scheduler:
                     "DELETE FROM runtime_state WHERE key=?", (key,)
                 )
                 continue
+
+            job_id_raw = key.removeprefix("orphan_photo:")
+            job_done = False
+            if job_id_raw.isdigit():
+                job_done = (
+                    await self.db.scalar(
+                        "SELECT status FROM jobs WHERE id=?",
+                        (int(job_id_raw),),
+                    )
+                    == "done"
+                )
+            post_exists = await self.db.scalar(
+                "SELECT 1 FROM posts WHERE channel_id=? AND photo_message_id=?",
+                (channel_id, message_id),
+            )
+            if job_done or post_exists:
+                # The post is live; only the stale recovery marker is left.
+                await self.db.execute(
+                    "DELETE FROM runtime_state WHERE key=?", (key,)
+                )
+                continue
+
             try:
-                await sender.delete_message(channel_id, message_id)
+                deleted = await sender.delete_message(channel_id, message_id)
             except Exception:
                 logger.warning(
                     "could not delete orphan photo %s in %s",
@@ -331,6 +380,19 @@ class Scheduler:
                     channel_id,
                     exc_info=True,
                 )
+                continue
+            if deleted is False:
+                logger.warning(
+                    "Telegram refused to delete orphan photo %s in %s; "
+                    "keeping state",
+                    message_id,
+                    channel_id,
+                )
+                await self._notify(
+                    f"Не удалось удалить фото {message_id} в канале "
+                    f"{channel_id}; удалите его вручную."
+                )
+                continue
             await self.db.execute("DELETE FROM runtime_state WHERE key=?", (key,))
 
     async def _has_pending_backfill(self) -> bool:
