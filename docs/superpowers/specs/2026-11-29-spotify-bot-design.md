@@ -193,16 +193,20 @@ jobs(
   channel_id INTEGER NOT NULL,
   spotify_id TEXT REFERENCES tracks(spotify_id),
   file_path TEXT,
+  file_unique_id TEXT,
   kind TEXT NOT NULL,                   -- backfill | steady | manual
   priority INTEGER NOT NULL DEFAULT 0,
   status TEXT NOT NULL,                 -- pending | processing | missing | failed | cancelled | done
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,
   order_key INTEGER NOT NULL DEFAULT 0, -- порядок backfill: oldest/newest/playlist
+  raw_chat_id INTEGER,                  -- для удаления сырого manual-поста
+  raw_message_id INTEGER,
   available_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  UNIQUE(channel_id, spotify_id)
+  UNIQUE(channel_id, spotify_id),
+  UNIQUE(channel_id, file_unique_id)
 )
 
 posts(
@@ -228,8 +232,7 @@ manual_ingest(
   raw_message_id INTEGER,
   status TEXT NOT NULL,                 -- queued | posted | duplicate | failed
   created_at TEXT NOT NULL,
-  UNIQUE(channel_id, message_id),
-  UNIQUE(channel_id, file_unique_id)
+  UNIQUE(channel_id, message_id)
 )
 
 auth(
@@ -250,8 +253,8 @@ runtime_state(
 Ключевые ограничения:
 
 - `posts` уникален по `(channel_id, post_key)`; частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)` где не NULL.
-- `manual_ingest` уникален по `(channel_id, message_id)` и `(channel_id, file_unique_id)` где не NULL; повторный апдейт не создаёт job.
-- `jobs` уникален по `(channel_id, spotify_id)`; manual может поднять приоритет существующего.
+- `manual_ingest` уникален по `(channel_id, message_id)`; повторный апдейт не создаёт job. Дубль того же файла в новом посте ловится по `posts.file_unique_id`, а не по ingest-таблице, чтобы ответить «уже было».
+- `jobs` уникален по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)` где не NULL; manual может поднять приоритет существующего. Это не даёт двум manual-джобам одного файла обогнать друг друга.
 - Дедуп и история — per-channel: тестовые посты не расходуют треки прод-канала.
 - `track_sources` хранит все источники; `tracks.primary_source_id` — выбранный для карточки.
 

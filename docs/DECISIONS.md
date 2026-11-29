@@ -28,7 +28,7 @@ APScheduler внутри процесса. Backfill каждые 10 минут, 
 
 ## D-007. Дедуп per-channel по двум ключам
 
-`posts` PK `(channel_id, post_key)`, `post_key` = `spotify:<id>` или `file:<unique_id>`; частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)`. `manual_ingest` уникален по `(channel_id, message_id)` и `(channel_id, file_unique_id)`. Тестовые посты не расходуют прод; рестарт не плодит дубли.
+`posts` PK `(channel_id, post_key)`, `post_key` = `spotify:<id>` или `file:<unique_id>`; частичные уникальные индексы по `(channel_id, spotify_id)` и `(channel_id, file_unique_id)`. `manual_ingest` уникален по `(channel_id, message_id)`; дубль того же файла в новом посте ловится по `posts.file_unique_id`. Тестовые посты не расходуют прод; рестарт не плодит дубли.
 
 ## D-008. Панель карточки — реальный источник
 
