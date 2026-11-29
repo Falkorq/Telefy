@@ -1,7 +1,7 @@
 # Отчёт: Spotify → Telegram, v3
 
-**Ветка:** `spotify-bot-v3`  
-**Последний код-коммит:** `d3a6781` (final fix wave; база `c44b11d`)  
+**Ветка:** `main` (рабочая ветка `telefy-control`)  
+**Последний код-коммит:** `2c2802a` (v3.1 control panel)  
 **Репозиторий:** `F:\projects\bots\spotify-bot-v3`
 
 ## Автоматические гейты

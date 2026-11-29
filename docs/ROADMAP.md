@@ -4,7 +4,7 @@
 
 ## Сейчас
 
-- 2026-11-29: v3 + owner control panel готовы. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 519 passed / 4 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `telefy-control` (после merge в `main`), отчёт: `docs/REPORT.md`.
+- 2026-11-29: v3 + owner control panel готовы. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 519 passed / 4 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `main` (код `2c2802a`), отчёт: `docs/REPORT.md`.
 - Control panel: same bot owner DM, dynamic `collections`, playlist-link add + backfill, liked toggle, sync/coverage/pause, rich messages + `TgAndroidIcons` fallback. Live rich/Docker gates не прогонялись.
 - Живые гейты не прогонялись: нет реальных Telegram/Spotify credentials, тест-канала и Docker daemon. Coverage на реальной библиотеке не измерен; FLAC-транскод проверен только синтетическим fixture. Прод-канал не трогали.
 - Перед live: заполнить `.env`, `bot auth`, `bot coverage --fetch`, `bot backfill --dry-run`, Docker/local Bot API, затем чеклист `docs/RUNBOOK.md`; старые посты прода очистить или подтвердить повторы.
