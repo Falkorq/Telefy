@@ -1,0 +1,79 @@
+# Отчёт: Spotify → Telegram, v3
+
+**Ветка:** `spotify-bot-v3`  
+**Последний код-коммит:** `d3a6781` (final fix wave; база `c44b11d`)  
+**Репозиторий:** `F:\projects\bots\spotify-bot-v3`
+
+## Автоматические гейты
+
+- `ruff check .` — clean.
+- `mypy .` — clean (44 source files).
+- `pytest -q` — **433 passed, 4 skipped**.
+- `python -m spotify_bot render --dry-run --out STATE/preview` — 3 PNG, проверены 1440×1080.
+- `scripts/gates.ps1` / `scripts/gates.sh` — exit 0 (из активированного `.venv`).
+
+3 PNG:
+
+- `STATE/preview/card-01-normal.png`
+- `STATE/preview/card-02-long-title.png`
+- `STATE/preview/card-03-no-cover.png`
+
+Запуск:
+
+```powershell
+.venv\Scripts\Activate.ps1
+scripts\gates.ps1
+```
+
+или:
+
+```bash
+source .venv/bin/activate
+bash scripts/gates.sh
+```
+
+## Что не прогнано (честно)
+
+- **Живой тест-канал:** не прогнан — нет реальных `TG_BOT_TOKEN`/каналов.
+  Тестовых `message_id` нет, в прод ничего не постилось.
+- **Coverage на реальной библиотеке:** не измерен — нет Spotify credentials.
+  `STATE/reports/missing.csv` не сгенерирован; CLI/CSV готовы, колонки в
+  `docs/superpowers/specs/2026-11-29-spotify-bot-design.md` §7.6.
+- **Docker:** `docker build` / `docker compose up` не запускались (нет daemon).
+  Compose/YAML проверены статически; образ `aiogram/telegram-bot-api:latest`
+  и uid/gid 101 сверены с Docker Hub/официальным README.
+- **FLAC-транскод:** проверен синтетическим fixture; реальный FLAC — в live
+  чеклисте.
+- **Прод:** `PROD_ENABLED=false`; отмашки/постинга не было.
+
+## Следующие шаги
+
+1. Заполнить `.env` реальными токенами/каналами, `TELEGRAM_API_ID/HASH`.
+2. `bot auth`; `bot coverage --fetch`; `bot backfill --dry-run --limit 3`.
+3. Прогнать тест-канал по `docs/RUNBOOK.md`: mp3, flac, Spotify-ссылка, дубль,
+   рестарт, scheduled backfill/steady.
+4. Проверить Docker/local Bot API на VPS, `/healthz`, бэкап.
+5. Очистить старые посты прода (или подтвердить повторы), `PROD_ENABLED=true`,
+   один живой пост после отмашки.
+
+## Rulings (приняты по ходу)
+
+- **Frozen dataclasses остаются.** Тесты используют `dataclasses.replace`; цена — правки двух тестовых сниппетов.
+- **`CardData` экспортируется из `card.layout`.** Цена — фиксированный import path.
+- **`track_sources` глобальный, `jobs`/`posts` per-channel.** Цена — если источники когда-то разойдутся по каналам, нужна схема per-channel.
+- **Параллелизация через отдельные worktree.** Цена — merge/rework при пересечении файлов; конфликтов не осталось.
+- **Version tokens (`live/acoustic/extended/remix/instrumental`) должны совпадать.** Цена — можно пропустить легитимную альтернативную версию, зато не публикуется чужая.
+- **Task 9: `await ensure_playable_audio`, финальный файл в `INBOX`/`files`.** Цена — план/тесты пришлось синхронизировать.
+- **Streamrip только через `STREAMRIP_CONFIG`.** Env-креды Tidal/Qobuz/Deezer не используются; цена — env-only настройка не работает, Tidal требует `rip config`.
+- **Local Bot API — `aiogram/telegram-bot-api:latest`, uid/gid 101, read-only volume.** Цена — Docker runtime здесь не проверен.
+
+## Известные остаточные окна
+
+Гарантия at-most-once не абсолютна: краш между принятием Telegram аудио/фото и
+коммитом `sending:<job>`-состояния, неоднозначные сетевые ретраи и тик
+планировщика, уже летящий во время `publish --once`, могут дать редкий дубль.
+Это задокументировано в `final-fix-report.md`; без idempotency key на стороне
+Telegram окно полностью не закрывается.
+
+Остальные отложенные minor-находки финального review не блокируют дефолтный
+путь; они перечислены в `.superpowers/sdd/2026-11-29-spotify-bot/`.

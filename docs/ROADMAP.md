@@ -4,7 +4,7 @@
 
 ## Сейчас
 
-- 2026-11-29: реализация v3 завершена. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 420 passed / 2 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `spotify-bot-v3`, последний merge `2a4c038` + Task 12 fix `aad9f93`.
+- 2026-11-29: реализация v3 завершена; финальный review — все findings addressed. Автоматические гейты: `ruff`/`mypy` clean, `pytest` 433 passed / 4 skipped, `render --dry-run` 3 PNG 1440×1080 (verified). Ветка `spotify-bot-v3`, последний код-коммит `d3a6781`. Отчёт: `docs/REPORT.md`.
 - Живые гейты не прогонялись: нет реальных Telegram/Spotify credentials, тест-канала и Docker daemon. Coverage на реальной библиотеке не измерен; FLAC-транскод проверен только синтетическим fixture. Прод-канал не трогали.
 - Перед live: заполнить `.env`, `bot auth`, `bot coverage --fetch`, `bot backfill --dry-run`, Docker/local Bot API, затем чеклист `docs/RUNBOOK.md`; старые посты прода очистить или подтвердить повторы.
 
@@ -68,7 +68,7 @@
 
 - [x] `ruff check .`
 - [x] `mypy .`
-- [x] `pytest -q` (420 passed, 2 skipped)
+- [x] `pytest -q` (433 passed, 4 skipped)
 - [x] 3 PNG 1440×1080 verified.
 - [ ] Test channel: mp3, flac, link, duplicate, restart, scheduled. **Blocked:** no real tokens/channels.
 - [ ] Coverage ≥85% или честный отчёт. **Blocked:** no Spotify credentials/library.
