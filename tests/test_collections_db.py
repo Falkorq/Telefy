@@ -12,7 +12,7 @@ from spotify_bot.models import Collection, Track, TrackSource
 
 @pytest.mark.asyncio
 async def test_migration_two_creates_collections_table(db: Database) -> None:
-    assert await db.scalar("select max(version) from schema_version") == 5
+    assert await db.scalar("select max(version) from schema_version") == 6
     indexes = {
         row["name"] for row in await db.fetch_all("pragma index_list(collections)")
     }
@@ -42,7 +42,7 @@ async def test_migration_three_adds_revision_to_existing_database(tmp_path) -> N
 
         await db.migrate()
 
-        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 5
+        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 6
         assert await db.scalar(
             "SELECT revision FROM collections WHERE id='old'"
         ) == 0
@@ -69,14 +69,14 @@ async def test_migration_repairs_version_four_without_storage(tmp_path) -> None:
 
         await db.migrate()
 
-        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 5
+        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 6
         tables = {
             row["name"]
             for row in await db.fetch_all(
                 "SELECT name FROM sqlite_master WHERE type='table'"
             )
         }
-        assert {"match_reports", "search_cache"} <= tables
+        assert {"match_reports", "match_reviews", "search_cache"} <= tables
         files = {row["name"] for row in await db.fetch_all("pragma table_info(files)")}
         assert "sample_rate" in files
     finally:

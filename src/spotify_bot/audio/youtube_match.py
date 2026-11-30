@@ -23,6 +23,8 @@ MIN_ARTIST_SCORE: Final = 45.0
 STRONG_DURATION_S: Final = 3.0
 MAX_DURATION_S: Final = 8.0
 MAX_OFFICIAL_BONUS: Final = 10.0
+REVIEW_MIN_SCORE: Final = 65.0
+REVIEW_MAX_DURATION_S: Final = 20.0
 
 _ARTIST_SEPARATOR = re.compile(
     r"\s*(?:,|&|;|/|\b(?:feat|ft|featuring)\b\.?)\s*",
@@ -110,6 +112,7 @@ class ScoredCandidate:
 @dataclass(frozen=True, kw_only=True)
 class CandidateSelection:
     best: ScoredCandidate | None
+    review: ScoredCandidate | None
     ranked: tuple[ScoredCandidate, ...]
     reason: MatchReason | None
 
@@ -249,6 +252,9 @@ def select_candidate(
         )
     )
     best = next((item for item in ranked if item.accepted), None)
+    review = None
+    if best is None:
+        review = next((item for item in ranked if _reviewable(track, item)), None)
     reason: MatchReason | None = None
     if best is None:
         if not ranked:
@@ -257,7 +263,16 @@ def select_candidate(
             reason = MatchReason.DURATION_MISMATCH
         else:
             reason = MatchReason.BELOW_THRESHOLD
-    return CandidateSelection(best=best, ranked=ranked, reason=reason)
+    return CandidateSelection(
+        best=best, review=review, ranked=ranked, reason=reason
+    )
+
+
+def _reviewable(track: Track, item: ScoredCandidate) -> bool:
+    if item.title_score < 70.0 or item.score < REVIEW_MIN_SCORE:
+        return False
+    diff = _duration_diff(track, item.candidate.duration_s)
+    return diff is None or diff <= REVIEW_MAX_DURATION_S
 
 
 def rescore_candidate(
@@ -322,6 +337,16 @@ def _artist_similarity(artist: str, channel: str | None) -> float:
     for target in target_aliases:
         for alias in channel_aliases:
             best = max(best, float(fuzz.token_set_ratio(target, alias)))
+    # Artist channels are often written without spaces ("KateBushMusic").
+    compact_channel = channel_text.replace(" ", "")
+    for target in target_aliases:
+        compact_target = target.replace(" ", "")
+        if len(compact_target) < 4:
+            continue
+        if compact_channel == compact_target:
+            best = max(best, 100.0)
+        elif compact_channel.startswith(compact_target):
+            best = max(best, 95.0)
     return best
 
 

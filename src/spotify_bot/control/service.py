@@ -5,7 +5,7 @@ from __future__ import annotations
 from ..config import Settings
 from ..coverage import compute_coverage
 from ..db import Database
-from ..models import Collection
+from ..models import Collection, utcnow_iso
 from ..pause import PAUSED_STATE_KEY, PauseGate
 from ..spotify.client import SpotifyClient, parse_playlist_id
 from ..spotify.poll import PollResult, SpotifyPoller
@@ -149,6 +149,29 @@ class CollectionService:
             posted=report.posted,
             missing=missing,
         )
+
+    async def approve_review(self, review_id: int) -> bool:
+        review = await self.db.approve_match_review(review_id)
+        if review is None:
+            return False
+        await self.db.execute(
+            "UPDATE jobs SET status='pending', available_at=NULL, last_error=NULL, "
+            "attempts=0, updated_at=? WHERE spotify_id=? "
+            "AND status IN ('missing', 'failed')",
+            (utcnow_iso(), review.spotify_id),
+        )
+        return True
+
+    async def reject_review(self, review_id: int) -> bool:
+        review = await self.db.reject_match_review(review_id)
+        if review is None:
+            return False
+        await self.db.execute(
+            "UPDATE jobs SET status='cancelled', last_error='owner rejected', "
+            "updated_at=? WHERE spotify_id=? AND status IN ('missing', 'failed')",
+            (utcnow_iso(), review.spotify_id),
+        )
+        return True
 
     async def set_paused(self, paused: bool) -> None:
         await self.pause_gate.set_paused(paused)

@@ -13,6 +13,7 @@ from ..models import (
     CandidateReport,
     MatchReason,
     MatchReport,
+    MatchReview,
     Track,
     utcnow_iso,
 )
@@ -178,15 +179,27 @@ class AudioAcquirer:
                     ),
                 )
 
-        return AcquisitionOutcome(
-            audio=None,
-            report=_missing_report(
-                track,
-                attempted=attempted,
-                results=results,
-                candidates=_merge_candidates(candidates, ()),
-            ),
+        report = _missing_report(
+            track,
+            attempted=attempted,
+            results=results,
+            candidates=_merge_candidates(candidates, ()),
         )
+        review = next((item.review for item in results if item.review), None)
+        if review is not None and track.spotify_id:
+            await self.db.upsert_match_review(
+                MatchReview(
+                    spotify_id=track.spotify_id,
+                    video_id=review.video_id,
+                    url=review.url or f"https://www.youtube.com/watch?v={review.video_id}",
+                    title=review.title,
+                    channel=review.channel,
+                    duration_s=review.duration_s,
+                    score=review.score,
+                    reason_code=report.reason_code.value,
+                )
+            )
+        return AcquisitionOutcome(audio=None, report=report)
 
     async def _accept_reported(
         self, track: Track, provider_name: str, result: ProviderResult

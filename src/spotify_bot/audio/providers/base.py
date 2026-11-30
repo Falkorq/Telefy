@@ -23,6 +23,7 @@ class ProviderResult:
     query: str | None = None
     candidates: tuple[CandidateReport, ...] = ()
     selected: CandidateReport | None = None
+    review: CandidateReport | None = None
     duration_diff_s: float | None = None
     actual_codec: str | None = None
     actual_bitrate: int | None = None

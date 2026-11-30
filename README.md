@@ -179,6 +179,11 @@ karaoke, sped up, nightcore, 8D, reaction). The best candidate above the gate
 is downloaded with native `bestaudio`; tags are not required for acceptance.
 ffprobe records the actual codec, bitrate, duration and sample rate.
 
+A borderline candidate (score ≥ 65, title match ≥ 70, duration within 20 s) is
+not published on its own: the owner receives one DM with the video, channel,
+duration and score plus «Опубликовать/Пропустить» buttons. Approval force-downloads
+that exact URL but still probes the file; rejection cancels the job.
+
 The opt-in `YTDLP_DURATION_TOLERANCE_S` (default 5, max 8) applies only to
 yt-dlp. It is a maximum, not a replacement for the title/artist gate.
 Local/streamrip/index remain at 3 s. The image installs `yt-dlp[default]`
@@ -231,7 +236,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           598 passed, 4 skipped
+pytest -q           606 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

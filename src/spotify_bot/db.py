@@ -25,6 +25,7 @@ from .models import (
     ManualIngest,
     MatchReason,
     MatchReport,
+    MatchReview,
     Post,
     Track,
     TrackSource,
@@ -224,12 +225,34 @@ MIGRATION_4 = "ALTER TABLE files ADD COLUMN sample_rate INTEGER;\n" + MATCH_STOR
 # CREATE ... IF NOT EXISTS never touches existing rows.
 MIGRATION_5 = MATCH_STORAGE_SQL
 
+MIGRATION_6 = """
+CREATE TABLE IF NOT EXISTS match_reviews (
+  id INTEGER PRIMARY KEY,
+  spotify_id TEXT NOT NULL UNIQUE,
+  video_id TEXT NOT NULL,
+  url TEXT NOT NULL,
+  title TEXT NOT NULL,
+  channel TEXT,
+  duration_s REAL,
+  score REAL,
+  reason_code TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  notified_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_match_reviews_status
+  ON match_reviews(status, updated_at);
+"""
+
 MIGRATIONS: tuple[str, ...] = (
     MIGRATION_1,
     MIGRATION_2,
     MIGRATION_3,
     MIGRATION_4,
     MIGRATION_5,
+    MIGRATION_6,
 )
 
 COLLECTIONS_BOOTSTRAP_KEY = "collections_bootstrapped"
@@ -1315,6 +1338,105 @@ class Database:
             "DELETE FROM match_reports WHERE spotify_id=?", (spotify_id,)
         )
 
+    async def upsert_match_review(self, review: MatchReview) -> MatchReview:
+        existing = await self.get_match_review(review.spotify_id)
+        if existing is not None and existing.status in {"approved", "used"}:
+            return existing
+        await self.execute(
+            """
+            INSERT INTO match_reviews (
+              spotify_id, video_id, url, title, channel, duration_s, score,
+              reason_code, status, created_at, updated_at, notified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)
+            ON CONFLICT(spotify_id) DO UPDATE SET
+              video_id=excluded.video_id,
+              url=excluded.url,
+              title=excluded.title,
+              channel=excluded.channel,
+              duration_s=excluded.duration_s,
+              score=excluded.score,
+              reason_code=excluded.reason_code,
+              status='pending',
+              notified_at=CASE
+                WHEN match_reviews.video_id = excluded.video_id
+                THEN match_reviews.notified_at
+                ELSE NULL
+              END,
+              updated_at=excluded.updated_at
+            """,
+            (
+                review.spotify_id,
+                review.video_id,
+                review.url,
+                review.title,
+                review.channel,
+                review.duration_s,
+                review.score,
+                review.reason_code,
+                review.created_at,
+                review.updated_at,
+            ),
+        )
+        stored = await self.get_match_review(review.spotify_id)
+        if stored is None:  # pragma: no cover - the insert just wrote it
+            raise RuntimeError("match review insert returned no row")
+        return stored
+
+    async def get_match_review(self, spotify_id: str) -> MatchReview | None:
+        row = await self.fetch_one(
+            "SELECT * FROM match_reviews WHERE spotify_id=?", (spotify_id,)
+        )
+        return self._match_review_from_row(row) if row is not None else None
+
+    async def get_pending_review(self, spotify_id: str) -> MatchReview | None:
+        row = await self.fetch_one(
+            "SELECT * FROM match_reviews WHERE spotify_id=? AND status='pending'",
+            (spotify_id,),
+        )
+        return self._match_review_from_row(row) if row is not None else None
+
+    async def get_approved_review(self, spotify_id: str) -> MatchReview | None:
+        row = await self.fetch_one(
+            "SELECT * FROM match_reviews WHERE spotify_id=? AND status='approved'",
+            (spotify_id,),
+        )
+        return self._match_review_from_row(row) if row is not None else None
+
+    async def approve_match_review(self, review_id: int) -> MatchReview | None:
+        await self.execute(
+            "UPDATE match_reviews SET status='approved', updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (utcnow_iso(), review_id),
+        )
+        row = await self.fetch_one(
+            "SELECT * FROM match_reviews WHERE id=?", (review_id,)
+        )
+        return self._match_review_from_row(row) if row is not None else None
+
+    async def reject_match_review(self, review_id: int) -> MatchReview | None:
+        await self.execute(
+            "UPDATE match_reviews SET status='rejected', updated_at=? "
+            "WHERE id=? AND status='pending'",
+            (utcnow_iso(), review_id),
+        )
+        row = await self.fetch_one(
+            "SELECT * FROM match_reviews WHERE id=?", (review_id,)
+        )
+        return self._match_review_from_row(row) if row is not None else None
+
+    async def mark_review_notified(self, review_id: int) -> None:
+        now = utcnow_iso()
+        await self.execute(
+            "UPDATE match_reviews SET notified_at=?, updated_at=? WHERE id=?",
+            (now, now, review_id),
+        )
+
+    async def mark_review_used(self, review_id: int) -> None:
+        await self.execute(
+            "UPDATE match_reviews SET status='used', updated_at=? WHERE id=?",
+            (utcnow_iso(), review_id),
+        )
+
     async def set_search_cache(
         self, cache_key: str, payload: str, ttl_hours: float
     ) -> None:
@@ -1516,6 +1638,24 @@ class Database:
             source=row["source"],
             created_at=row["created_at"],
             deleted_at=row["deleted_at"],
+        )
+
+    @staticmethod
+    def _match_review_from_row(row: dict[str, Any]) -> MatchReview:
+        return MatchReview(
+            id=int(row["id"]),
+            spotify_id=str(row["spotify_id"]),
+            video_id=str(row["video_id"]),
+            url=str(row["url"]),
+            title=str(row["title"]),
+            channel=row["channel"],
+            duration_s=row["duration_s"],
+            score=row["score"],
+            reason_code=row["reason_code"],
+            status=row["status"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            notified_at=row.get("notified_at"),
         )
 
     @staticmethod

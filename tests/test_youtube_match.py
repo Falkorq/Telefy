@@ -109,6 +109,13 @@ def test_exact_title_and_duration_can_accept_an_aggregator_channel(track):
     assert scored.title_score >= 95
 
 
+def test_compact_artist_channel_is_recognized(track):
+    scored = _score(track, _candidate(channel="TameImpalaMusic"))
+
+    assert scored.artist_score >= 90
+    assert "artist_channel" in scored.signals
+
+
 def test_official_signals_are_additive_not_binary(track):
     plain_artist_channel = _score(track, _candidate(channel="Tame Impala"))
     topic = _score(track, _candidate(channel="Tame Impala - Topic"))
@@ -138,6 +145,26 @@ def test_provided_to_youtube_is_a_signal(track):
 
     assert "provided_by" in scored.signals
     assert scored.official_bonus >= 5
+
+
+def test_borderline_candidate_is_returned_for_owner_review(track):
+    selection = select_candidate(
+        track,
+        [
+            _candidate(
+                title=track.title,
+                channel="Random Uploads",
+                duration_s=220.0,
+            )
+        ],
+        duration_tolerance_s=5.0,
+        min_score=80.0,
+    )
+
+    assert selection.best is None
+    assert selection.review is not None
+    assert selection.review.score >= 65
+    assert selection.review.title_score >= 70
 
 
 def test_empty_search_returns_no_candidates(track):

@@ -206,6 +206,14 @@ class FakeControlService:
         self.calls.append(("set_paused", paused))
         self.paused = paused
 
+    async def approve_review(self, review_id: int) -> bool:
+        self.calls.append(("approve_review", review_id))
+        return True
+
+    async def reject_review(self, review_id: int) -> bool:
+        self.calls.append(("reject_review", review_id))
+        return True
+
     def _index(self, collection_id: str) -> int:
         for index, collection in enumerate(self.collections):
             if collection.id == collection_id:
@@ -529,6 +537,32 @@ async def test_home_callback_renders_dashboard(
 
     assert ("dashboard", CHANNEL_ID) in control.calls
     assert "Telefy" in rich_html(bot)
+
+
+async def test_review_approve_callback_resets_job(
+    handlers: ControlHandlers, control: FakeControlService
+) -> None:
+    bot = FakeBot()
+
+    await handlers.on_callback(make_callback("tf:review:7:approve"), bot)  # type: ignore[arg-type]
+
+    assert ("approve_review", 7) in control.calls
+    assert bot.deleted == [(CHAT_ID, 77)]
+    html = rich_html(bot)
+    assert "одобрен" in html
+
+
+async def test_review_reject_callback_cancels_job(
+    handlers: ControlHandlers, control: FakeControlService
+) -> None:
+    bot = FakeBot()
+
+    await handlers.on_callback(make_callback("tf:review:9:reject"), bot)  # type: ignore[arg-type]
+
+    assert ("reject_review", 9) in control.calls
+    assert bot.deleted == [(CHAT_ID, 77)]
+    html = rich_html(bot)
+    assert "пропущен" in html
 
 
 async def test_unknown_callback_returns_dashboard_with_notice(

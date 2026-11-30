@@ -13,7 +13,7 @@ from spotify_bot.audio.providers.ytdlp import (
     YtDlpProvider,
     classify_ytdlp_error,
 )
-from spotify_bot.models import MatchReason, MatchReport, utcnow_iso
+from spotify_bot.models import MatchReason, MatchReport, MatchReview, utcnow_iso
 
 
 def _entry(
@@ -274,6 +274,51 @@ async def test_cookie_source_is_not_rewritten_by_ytdlp(tmp_path, monkeypatch):
     assert captured["cookie_path"] != str(source)
     assert not Path(captured["cookie_path"]).exists()
     assert source.read_text(encoding="utf-8") == content
+
+
+async def test_approved_review_forces_candidate_download(
+    db, track, tmp_path, monkeypatch
+):
+    review = await db.upsert_match_review(
+        MatchReview(
+            spotify_id=track.spotify_id,
+            video_id="approved001",
+            url="https://www.youtube.com/watch?v=approved001",
+            title=track.title,
+            channel=track.artist,
+            duration_s=230.0,
+            score=66.0,
+            reason_code="below_threshold",
+        )
+    )
+    assert review.id is not None
+    await db.approve_match_review(review.id)
+    provider = YtDlpProvider(tmp_path, db=db, retry_backoff_s=0)
+
+    async def fake_run(args, timeout_s):
+        template = Path(args[args.index("--output") + 1])
+        path = Path(str(template).replace("%(id)s", "approved001").replace("%(ext)s", "m4a"))
+        path.write_bytes(b"audio")
+        return 0, f"{path}\n", ""
+
+    async def fake_probe(path):
+        return AudioProbe(
+            codec="aac",
+            bitrate=256_000,
+            duration_s=230.0,
+            sample_rate=44_100,
+            size=2048,
+        )
+
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.probe_audio", fake_probe)
+
+    result = await provider.acquire_result(track)
+
+    assert result.path is not None
+    assert result.selected is not None
+    assert result.selected.video_id == "approved001"
+    assert await db.get_approved_review(track.spotify_id) is None
 
 
 async def test_bot_check_cooldown_stops_network_storm(db, track, tmp_path, monkeypatch):

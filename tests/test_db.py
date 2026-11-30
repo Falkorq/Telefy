@@ -12,6 +12,7 @@ from spotify_bot.models import (
     ManualIngest,
     MatchReason,
     MatchReport,
+    MatchReview,
     Post,
     TrackSource,
     utcnow_iso,
@@ -37,6 +38,7 @@ async def test_migrate_creates_tables(tmp_path):
         "schema_version",
         "collections",
         "match_reports",
+        "match_reviews",
         "search_cache",
     } <= names
     assert await db.get_state("missing", "fallback") == "fallback"
@@ -136,6 +138,66 @@ async def test_match_report_roundtrip(db):
     assert stored.http_status == 429
     listed = await db.list_match_reports(status="missing")
     assert [item.spotify_id for item in listed] == ["sp-report"]
+
+
+@pytest.mark.asyncio
+async def test_match_review_roundtrip_and_approval(db):
+    review = await db.upsert_match_review(
+        MatchReview(
+            spotify_id="sp-review",
+            video_id="abc123def45",
+            url="https://www.youtube.com/watch?v=abc123def45",
+            title="Song (Official Video)",
+            channel="Artist",
+            duration_s=197.0,
+            score=66.1,
+            reason_code="duration_mismatch",
+        )
+    )
+
+    assert review.id is not None
+    assert (await db.get_pending_review("sp-review")) is not None
+    approved = await db.approve_match_review(review.id)
+    assert approved is not None
+    assert approved.status == "approved"
+    assert (await db.get_pending_review("sp-review")) is None
+    assert (await db.get_approved_review("sp-review")) is not None
+    await db.mark_review_used(review.id)
+    assert (await db.get_approved_review("sp-review")) is None
+
+
+@pytest.mark.asyncio
+async def test_repeated_review_upsert_keeps_owner_notification(db):
+    review = await db.upsert_match_review(
+        MatchReview(
+            spotify_id="sp-review-notify",
+            video_id="samevideo01",
+            url="https://www.youtube.com/watch?v=samevideo01",
+            title="Song",
+        )
+    )
+    assert review.id is not None
+    await db.mark_review_notified(review.id)
+
+    same = await db.upsert_match_review(
+        MatchReview(
+            spotify_id="sp-review-notify",
+            video_id="samevideo01",
+            url="https://www.youtube.com/watch?v=samevideo01",
+            title="Song",
+        )
+    )
+    assert same.notified_at is not None
+
+    changed = await db.upsert_match_review(
+        MatchReview(
+            spotify_id="sp-review-notify",
+            video_id="newvideo002",
+            url="https://www.youtube.com/watch?v=newvideo002",
+            title="Song (other upload)",
+        )
+    )
+    assert changed.notified_at is None
 
 
 @pytest.mark.asyncio

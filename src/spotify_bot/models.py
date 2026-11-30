@@ -12,6 +12,7 @@ JobKind = Literal["backfill", "steady", "manual"]
 JobStatus = Literal["pending", "processing", "missing", "failed", "cancelled", "done"]
 ManualIngestStatus = Literal["queued", "posted", "duplicate", "failed"]
 MatchStatus = Literal["matched", "missing"]
+MatchReviewStatus = Literal["pending", "approved", "rejected", "used"]
 
 
 def utcnow_iso() -> str:
@@ -251,6 +252,25 @@ class MatchReport:
             payload["created_at"] = self.created_at
             payload["updated_at"] = self.updated_at
         return payload
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatchReview:
+    """A borderline YouTube candidate awaiting an owner decision."""
+
+    spotify_id: str
+    video_id: str
+    url: str
+    title: str
+    channel: str | None = None
+    duration_s: float | None = None
+    score: float | None = None
+    reason_code: str | None = None
+    status: MatchReviewStatus = "pending"
+    id: int | None = None
+    created_at: str = field(default_factory=utcnow_iso)
+    updated_at: str = field(default_factory=utcnow_iso)
+    notified_at: str | None = None
 
 
 def _optional_str(value: object) -> str | None:

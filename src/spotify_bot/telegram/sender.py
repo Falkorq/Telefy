@@ -20,11 +20,17 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import FSInputFile, InputRichMessage, ReplyParameters
+from aiogram.types import (
+    FSInputFile,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    InputRichMessage,
+    ReplyParameters,
+)
 from PIL import Image, ImageOps
 
 from ..config import Settings
-from ..models import Track
+from ..models import MatchReview, Track
 from .emoji import EmojiResolver
 from .links import PlatformLinks, build_caption, fetch_platform_links, format_post_link
 
@@ -274,6 +280,54 @@ class TelegramSender:
         return format_post_link(
             channel_id, self._chat_usernames[channel_id], message_id
         )
+
+    async def notify_owner_review(self, track: Track, review: MatchReview) -> None:
+        """Ask the owner to approve a borderline YouTube candidate."""
+        if review.id is None:
+            return
+        duration = (
+            f"{review.duration_s:.0f} c"
+            if review.duration_s is not None
+            else "duration unknown"
+        )
+        spotify_duration = (
+            f"{track.duration_ms / 1000:.0f} c"
+            if track.duration_ms is not None
+            else "?"
+        )
+        score = f"{review.score:.1f}" if review.score is not None else "?"
+        text = (
+            "⚠️ Спорное совпадение\n"
+            f"Spotify: {track.artist} — {track.title}\n"
+            f"YouTube: {review.title}\n"
+            f"Канал: {review.channel or 'неизвестен'}\n"
+            f"Длительность: YouTube {duration} / Spotify {spotify_duration} · "
+            f"score {score}\n\n"
+            "Опубликовать этот вариант?"
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="✅ Опубликовать",
+                        callback_data=f"tf:review:{review.id}:approve",
+                    ),
+                    InlineKeyboardButton(
+                        text="❌ Пропустить",
+                        callback_data=f"tf:review:{review.id}:reject",
+                    ),
+                ]
+            ]
+        )
+        try:
+            await self.bot.send_message(
+                self.settings.tg_owner_id,
+                text,
+                reply_markup=keyboard,
+            )
+        except Exception:
+            logger.exception("failed to send review DM")
+            raise
 
     async def notify_owner(self, text: str) -> None:
         """Send an owner DM; rich when premium emoji is available."""

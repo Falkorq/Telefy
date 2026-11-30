@@ -335,6 +335,9 @@ class ControlHandlers:
                 previous=previous,
             )
             return
+        if data.startswith("tf:review:"):
+            await self._review_action(bot, chat_id, data, previous)
+            return
         if data.startswith("tf:pl:"):
             await self._collection_action(bot, chat_id, data, previous)
             return
@@ -366,6 +369,36 @@ class ControlHandlers:
             notice=f"Избранное {state}.",
             previous=previous,
         )
+
+    async def _review_action(
+        self,
+        bot: Bot,
+        chat_id: int,
+        data: str,
+        previous: int,
+    ) -> None:
+        parts = data.split(":")
+        if len(parts) != 4 or not parts[2].isdigit():
+            raise ValueError("Некорректная кнопка проверки кандидата")
+        review_id = int(parts[2])
+        action = parts[3]
+        if action == "approve":
+            approved = await self.control.approve_review(review_id)
+            notice = (
+                "Кандидат одобрен, ставлю в очередь."
+                if approved
+                else "Кандидат уже обработан."
+            )
+        elif action == "reject":
+            rejected = await self.control.reject_review(review_id)
+            notice = (
+                "Кандидат пропущен."
+                if rejected
+                else "Кандидат уже обработан."
+            )
+        else:
+            raise ValueError("Неизвестное действие проверки кандидата")
+        await self._show_dashboard(bot, chat_id, notice=notice, previous=previous)
 
     async def _collection_action(
         self,

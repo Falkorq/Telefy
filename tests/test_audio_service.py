@@ -213,9 +213,16 @@ class ReportedProvider:
     name = "ytdlp"
     timeout_s = 1
 
-    def __init__(self, path: Path, *, reason: MatchReason = MatchReason.MATCHED):
+    def __init__(
+        self,
+        path: Path,
+        *,
+        reason: MatchReason = MatchReason.MATCHED,
+        review: bool = False,
+    ):
         self.path = path
         self.reason = reason
+        self.review = review
 
     async def acquire(self, track):
         return self.path if self.reason is MatchReason.MATCHED else None
@@ -236,6 +243,7 @@ class ReportedProvider:
             query=f"{track.artist} - {track.title}",
             candidates=(candidate,),
             selected=candidate if self.reason is MatchReason.MATCHED else None,
+            review=candidate if self.review else None,
             duration_diff_s=0.0,
             actual_codec="opus" if self.reason is MatchReason.MATCHED else None,
             actual_bitrate=160_000 if self.reason is MatchReason.MATCHED else None,
@@ -286,6 +294,31 @@ async def test_acquirer_accepts_reported_candidate_without_tags(
     assert report.source == "ytdlp"
     assert report.actual_sample_rate == 48_000
     assert report.candidates[0].video_id == "abc123def45"
+
+
+async def test_acquirer_persists_borderline_candidate_for_review(db, track, tmp_path):
+    await db.upsert_track(track)
+    candidate = tmp_path / "download.webm"
+    candidate.write_bytes(b"audio")
+    acquirer = AudioAcquirer(
+        db,
+        [
+            ReportedProvider(
+                candidate,
+                reason=MatchReason.BELOW_THRESHOLD,
+                review=True,
+            )
+        ],
+        tmp_path,
+    )
+
+    assert await acquirer.acquire(track) is None
+
+    review = await db.get_pending_review(track.spotify_id)
+    assert review is not None
+    assert review.video_id == "abc123def45"
+    assert review.url == "https://www.youtube.com/watch?v=abc123def45"
+    assert review.reason_code == "below_threshold"
 
 
 async def test_acquirer_rejects_reported_candidate_outside_ytdlp_tolerance(

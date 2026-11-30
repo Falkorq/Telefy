@@ -148,6 +148,10 @@ def tag_audio(path: Path, track: Track) -> None:
 
 
 def _source_bitrate(path: Path) -> int | None:
+    # Mutagen cannot read WebM/Opus-in-WebM downloads, and their bitrate is
+    # irrelevant: only MP3/M4A can skip transcoding anyway.
+    if path.suffix.lower() not in PLAYABLE_SUFFIXES:
+        return None
     try:
         return analyze_file(path).bitrate
     except Exception:

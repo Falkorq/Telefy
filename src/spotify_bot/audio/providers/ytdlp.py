@@ -116,6 +116,9 @@ class YtDlpProvider:
 
     async def acquire_result(self, track: Track) -> ProviderResult:
         started = time.monotonic()
+        forced = await self._approved_review(track)
+        if forced is not None:
+            return forced
         query = candidate_query(track)
         if await self._cooldown_active():
             return ProviderResult(
@@ -198,6 +201,7 @@ class YtDlpProvider:
                 reason=selection.reason or MatchReason.BELOW_THRESHOLD,
                 query=query,
                 candidates=tuple(item.to_report() for item in selection.top),
+                review=selection.review.to_report() if selection.review else None,
                 search_ms=search_ms,
                 http_status=search.http_status,
                 fingerprint=self.fingerprint,
@@ -459,17 +463,28 @@ class YtDlpProvider:
         track: Track,
         item: ScoredCandidate,
     ) -> _DownloadOutcome:
+        return await self._download_candidate(
+            track, item.candidate, enforce_duration=True
+        )
+
+    async def _download_candidate(
+        self,
+        track: Track,
+        candidate: YouTubeCandidate,
+        *,
+        enforce_duration: bool,
+    ) -> _DownloadOutcome:
         work_dir = Path(tempfile.mkdtemp(prefix="ytdlp-", dir=self.tmp_dir))
         started = time.monotonic()
         try:
             code, stdout, stderr = await self._run_with_retry(
-                self.build_download_args(item.candidate, work_dir), self.timeout_s
+                self.build_download_args(candidate, work_dir), self.timeout_s
             )
             if code != 0:
                 reason, http_status = classify_ytdlp_error(stderr, code)
                 logger.warning(
                     "yt-dlp download failed for %s: %s (%s)",
-                    item.candidate.video_id,
+                    candidate.video_id,
                     reason.value,
                     stderr.strip()[:300],
                 )
@@ -516,7 +531,11 @@ class YtDlpProvider:
                 )
 
             actual_diff = _duration_diff(track, probe.duration_s)
-            if actual_diff is not None and actual_diff > self.duration_tolerance_s:
+            if (
+                enforce_duration
+                and actual_diff is not None
+                and actual_diff > self.duration_tolerance_s
+            ):
                 candidate_path.unlink(missing_ok=True)
                 return _DownloadOutcome(
                     path=None,
@@ -536,6 +555,60 @@ class YtDlpProvider:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
     # -- cache ----------------------------------------------------------
+
+    async def _approved_review(self, track: Track) -> ProviderResult | None:
+        if self.db is None or not track.spotify_id:
+            return None
+        review = await self.db.get_approved_review(track.spotify_id)
+        if review is None or review.id is None:
+            return None
+        candidate = YouTubeCandidate(
+            video_id=review.video_id,
+            title=review.title,
+            channel=review.channel,
+            duration_s=review.duration_s,
+            url=review.url,
+        )
+        outcome = await self._download_candidate(
+            track, candidate, enforce_duration=False
+        )
+        report = CandidateReport(
+            video_id=review.video_id,
+            title=review.title,
+            channel=review.channel,
+            duration_s=review.duration_s,
+            score=review.score,
+            url=review.url,
+        )
+        if outcome.path is None:
+            return ProviderResult(
+                source=self.name,
+                reason=outcome.reason or MatchReason.DOWNLOAD_FAILED,
+                query=f"review:{review.id}",
+                candidates=(report,),
+                fingerprint=self.fingerprint,
+                download_ms=outcome.elapsed_ms,
+            )
+        await self.db.mark_review_used(review.id)
+        probe = outcome.probe
+        return ProviderResult(
+            source=self.name,
+            path=outcome.path,
+            reason=MatchReason.MATCHED,
+            query=f"review:{review.id}",
+            candidates=(report,),
+            selected=report,
+            duration_diff_s=_duration_diff(
+                track, probe.duration_s if probe is not None else None
+            ),
+            actual_codec=probe.codec if probe is not None else None,
+            actual_bitrate=probe.bitrate if probe is not None else None,
+            actual_duration_s=probe.duration_s if probe is not None else None,
+            actual_sample_rate=probe.sample_rate if probe is not None else None,
+            fingerprint=self.fingerprint,
+            download_ms=outcome.elapsed_ms,
+            probe_ms=outcome.probe_ms,
+        )
 
     async def _cooldown_active(self) -> bool:
         """Stop hammering YouTube after a confirmed bot check.

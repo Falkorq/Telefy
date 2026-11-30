@@ -77,9 +77,16 @@ def parse_sending_state(raw: Any) -> dict[str, Any] | None:
 class PublishError(RuntimeError):
     """A publication step failed and the job must not be marked done."""
 
-    def __init__(self, message: str, *, status: JobStatus = "failed") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: JobStatus = "failed",
+        review_pending: bool = False,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.review_pending = review_pending
 
 
 _REASON_TEXT: dict[str, str] = {
@@ -577,6 +584,8 @@ class PublishService:
                 )
         if mark_manual_failed:
             await self._set_manual_status(job, "failed")
+        if isinstance(exc, PublishError) and exc.review_pending:
+            return
         try:
             detail = str(exc).strip() or exc.__class__.__name__
             if not detail.startswith(("❌", "⚠️")):
@@ -759,6 +768,24 @@ class PublishService:
 
         acquired = await self.acquirer.acquire(track)
         if acquired is None:
+            review = (
+                await self.db.get_pending_review(track.spotify_id)
+                if track.spotify_id
+                else None
+            )
+            if review is not None:
+                if review.notified_at is None:
+                    try:
+                        await self.sender.notify_owner_review(track, review)
+                        if review.id is not None:
+                            await self.db.mark_review_notified(review.id)
+                    except Exception:
+                        logger.warning("could not send review DM", exc_info=True)
+                raise PublishError(
+                    "Нужно подтвердить спорный кандидат в личных сообщениях.",
+                    status="missing",
+                    review_pending=True,
+                )
             report = (
                 await self.db.get_match_report(track.spotify_id)
                 if track.spotify_id
