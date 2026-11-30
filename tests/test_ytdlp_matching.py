@@ -113,7 +113,7 @@ async def test_search_cache_avoids_second_search(db, track, tmp_path, monkeypatc
     assert first.path is None
     assert second.path is None
     assert second.reason is MatchReason.BELOW_THRESHOLD
-    assert calls == 1
+    assert calls == 3
     assert second.cache_hit is True
 
 
@@ -176,7 +176,7 @@ async def test_stale_negative_report_is_ignored(db, track, tmp_path, monkeypatch
 
     result = await provider.acquire_result(track)
 
-    assert calls == 1
+    assert calls == 3
     assert result.reason is MatchReason.NO_CANDIDATES
 
 
@@ -220,6 +220,14 @@ async def test_bot_check_on_one_video_does_not_abort_other_candidates(
         item.video_id == "aaa00000001" and item.rejected == "bot_check"
         for item in result.candidates
     )
+
+
+def test_search_args_use_the_explicit_query(tmp_path, track):
+    provider = YtDlpProvider(tmp_path)
+
+    args = provider.build_search_args(track, "custom artist - custom title")
+
+    assert args[-1] == "ytsearch5:custom artist - custom title"
 
 
 def test_proxy_is_passed_to_search_info_and_download(tmp_path, track):
@@ -312,7 +320,7 @@ async def test_stale_cooldown_from_other_cookies_is_ignored(
 
     result = await provider.acquire_result(track)
 
-    assert calls == 1
+    assert calls == 3
     assert result.reason is MatchReason.NO_CANDIDATES
 
 

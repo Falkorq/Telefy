@@ -118,6 +118,12 @@ class CandidateSelection:
         return self.ranked[:3]
 
 
+_EDIT_SUFFIX = re.compile(
+    r"\s+-\s+(?:slowed|super\s+slowed|sped\s*up|speed\s*up|nightcore|8d|reverb)\b.*$",
+    re.IGNORECASE,
+)
+
+
 def candidate_query(track: Track) -> str:
     """The stable YouTube search query for a Spotify track."""
     artist = track.artist.strip()
@@ -125,6 +131,32 @@ def candidate_query(track: Track) -> str:
     if artist and title:
         return f"{artist} - {title}"
     return artist or title
+
+
+def candidate_queries(track: Track) -> tuple[str, ...]:
+    """Useful search variants for edits and oddly tagged uploads.
+
+    The primary query stays exact. If YouTube has no result for a
+    ``- Slowed``/``- Sped Up`` suffix, retry the base title and the
+    artist+title form before declaring the track missing.
+    """
+    artist = " ".join(track.artist.replace(",", " ").split())
+    title = " ".join(track.title.split())
+    base_title = _EDIT_SUFFIX.sub("", title).strip()
+    variants = [
+        candidate_query(track),
+        f"{artist} {title}".strip(),
+        base_title,
+        f"{artist} {base_title}".strip(),
+    ]
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in variants:
+        key = value.casefold()
+        if value and key not in seen:
+            result.append(value)
+            seen.add(key)
+    return tuple(result)
 
 
 def score_candidate(

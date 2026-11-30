@@ -6,6 +6,7 @@ import pytest
 
 from spotify_bot.audio.youtube_match import (
     YouTubeCandidate,
+    candidate_queries,
     candidate_query,
     score_candidate,
     select_candidate,
@@ -180,3 +181,17 @@ def test_best_candidate_is_not_the_first_result(track):
 def test_candidate_query_has_stable_shape(track):
     assert candidate_query(track) == "Tame Impala - The Less I Know the Better"
     assert candidate_query(replace(track, artist="", title="Solo")) == "Solo"
+
+
+def test_candidate_queries_retry_slowed_edits_without_suffix(track):
+    slowed = replace(
+        track,
+        artist="akiaura, LONOWN",
+        title="pussypodium - Slowed",
+    )
+
+    queries = candidate_queries(slowed)
+
+    assert queries[0] == "akiaura, LONOWN - pussypodium - Slowed"
+    assert "pussypodium" in queries
+    assert any("akiaura LONOWN pussypodium" in query for query in queries)

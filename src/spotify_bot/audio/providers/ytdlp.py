@@ -25,6 +25,7 @@ from ..youtube_match import (
     CandidateSelection,
     ScoredCandidate,
     YouTubeCandidate,
+    candidate_queries,
     candidate_query,
     select_candidate,
     with_details,
@@ -142,11 +143,42 @@ class YtDlpProvider:
                 cache_hit=search.cache_hit,
             )
 
+        candidates = list(search.candidates)
         selection = select_candidate(
             track,
-            search.candidates,
+            candidates,
             duration_tolerance_s=self.duration_tolerance_s,
             min_score=self.min_score,
+        )
+        total_search_ms = search.elapsed_ms
+        last_reason = search.reason
+        last_http = search.http_status
+        cache_hit = search.cache_hit
+        for alternate in candidate_queries(track)[1:]:
+            if selection.best is not None:
+                break
+            alternate_search = await self._search(track, alternate)
+            total_search_ms += alternate_search.elapsed_ms
+            cache_hit = cache_hit or alternate_search.cache_hit
+            if alternate_search.candidates:
+                candidates = _merge_youtube_candidates(
+                    candidates, alternate_search.candidates
+                )
+            if alternate_search.reason is not None:
+                last_reason = alternate_search.reason
+                last_http = alternate_search.http_status
+            selection = select_candidate(
+                track,
+                candidates,
+                duration_tolerance_s=self.duration_tolerance_s,
+                min_score=self.min_score,
+            )
+        search = _SearchOutcome(
+            candidates=candidates,
+            elapsed_ms=total_search_ms,
+            reason=last_reason,
+            http_status=last_http,
+            cache_hit=cache_hit,
         )
         candidates, enrichment_ms = await self._enrich_missing_durations(
             track, selection
@@ -188,8 +220,9 @@ class YtDlpProvider:
 
     # -- commands -------------------------------------------------------
 
-    def build_search_args(self, track: Track) -> list[str]:
+    def build_search_args(self, track: Track, query: str | None = None) -> list[str]:
         """Build the flat ytsearch command (no download)."""
+        search_query = query.strip() if query is not None else candidate_query(track)
         args = [
             "yt-dlp",
             "--flat-playlist",
@@ -203,7 +236,7 @@ class YtDlpProvider:
             args.extend(["--cookies", str(self.cookies_file)])
         if self.proxy:
             args.extend(["--proxy", self.proxy])
-        args.append(f"ytsearch{self.search_results}:{candidate_query(track)}")
+        args.append(f"ytsearch{self.search_results}:{search_query}")
         return args
 
     def build_info_args(self, candidate: YouTubeCandidate) -> list[str]:
@@ -283,7 +316,7 @@ class YtDlpProvider:
 
         started = time.monotonic()
         code, stdout, stderr = await self._run_with_retry(
-            self.build_search_args(track), min(60, self.timeout_s)
+            self.build_search_args(track, query), min(60, self.timeout_s)
         )
         elapsed_ms = int((time.monotonic() - started) * 1000)
         if code != 0:
@@ -731,6 +764,15 @@ def _candidate_from_dict(value: dict[str, Any]) -> YouTubeCandidate | None:
         channel_verified=bool(value.get("channel_is_verified", False)),
         url=url,
     )
+
+
+def _merge_youtube_candidates(
+    first: list[YouTubeCandidate], second: list[YouTubeCandidate]
+) -> list[YouTubeCandidate]:
+    merged: dict[str, YouTubeCandidate] = {
+        item.video_id: item for item in (*first, *second)
+    }
+    return list(merged.values())
 
 
 def _candidate_to_dict(candidate: YouTubeCandidate) -> dict[str, Any]:
