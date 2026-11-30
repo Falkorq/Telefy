@@ -1,0 +1,42 @@
+{
+  "spotify_id": "sp-track-1",
+  "status": "missing",
+  "reason_code": "below_threshold",
+  "query": "Tame Impala - The Less I Know the Better",
+  "attempted_sources": [
+    "local",
+    "streamrip",
+    "ytdlp"
+  ],
+  "candidates": [
+    {
+      "video_id": "abc123def45",
+      "title": "The Less I Know the Better (Live)",
+      "channel": "Tame Impala",
+      "duration_s": 421.0,
+      "score": 61.2,
+      "rejected": "below_threshold",
+      "url": "https://www.youtube.com/watch?v=abc123def45",
+      "signals": [
+        "artist_channel"
+      ],
+      "penalties": [
+        "live"
+      ]
+    }
+  ],
+  "source": null,
+  "duration_diff_s": null,
+  "actual": {
+    "codec": null,
+    "bitrate": null,
+    "duration_s": null,
+    "sample_rate": null
+  },
+  "timings": {
+    "search_ms": 812,
+    "download_ms": null,
+    "probe_ms": null
+  },
+  "http_status": null
+}

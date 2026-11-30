@@ -162,7 +162,12 @@ def build_pipeline(
     sender = TelegramSender(bot, http, settings)  # type: ignore[arg-type]
     publish = PublishService(
         db,
-        AudioAcquirer(db, [provider], settings.inbox_dir),
+        AudioAcquirer(
+            db,
+            [provider],
+            settings.inbox_dir,
+            ytdlp_duration_tolerance_s=settings.ytdlp_duration_tolerance_s,
+        ),
         render_card,
         sender,
         settings,

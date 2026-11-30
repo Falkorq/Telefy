@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import replace
 from pathlib import Path
 
+from spotify_bot.audio.probe import AudioProbe
 from spotify_bot.audio.providers import (
     LocalProvider,
     StreamripProvider,
     YtDlpProvider,
     build_providers,
 )
+from spotify_bot.audio.youtube_match import YouTubeCandidate
 
 
 async def test_local_provider_returns_matching_file(db, track, audio_file):
@@ -41,54 +44,103 @@ async def test_local_provider_returns_none_without_files(db, track):
     assert await LocalProvider(db).acquire(track) is None
 
 
-def test_ytdlp_command_uses_search_and_cookies(tmp_path, track):
-    provider = YtDlpProvider(tmp_path, cookies_file=Path("cookies.txt"))
+def test_ytdlp_search_command_uses_configured_count_and_cookies(tmp_path, track):
+    provider = YtDlpProvider(
+        tmp_path,
+        cookies_file=Path("cookies.txt"),
+        search_results=7,
+    )
 
-    args = provider.build_args(track)
+    args = provider.build_search_args(track)
 
     assert args[0] == "yt-dlp"
-    assert "--no-playlist" in args
+    assert "--flat-playlist" in args
+    assert "--dump-single-json" in args
     assert "--no-progress" in args
-    assert "--extract-audio" in args
-    assert args[args.index("--audio-format") + 1] == "m4a"
-    assert args[args.index("--audio-quality") + 1] == "0"
-    assert args[args.index("--print") + 1] == "after_move:filepath"
-    assert f"{tmp_path}/%(id)s.%(ext)s" in args
-    assert "ytsearch1:Tame Impala - The Less I Know the Better" in args
+    assert args[-1] == "ytsearch7:Tame Impala - The Less I Know the Better"
     assert args[args.index("--cookies") + 1] == "cookies.txt"
 
 
-def test_ytdlp_command_without_cookies(tmp_path, track):
-    args = YtDlpProvider(tmp_path).build_args(track)
+def test_ytdlp_download_command_uses_bestaudio(tmp_path, track):
+    provider = YtDlpProvider(tmp_path)
+    candidate = YouTubeCandidate(
+        video_id="abc123def45",
+        title=track.title,
+        channel=track.artist,
+        duration_s=216.0,
+        url="https://www.youtube.com/watch?v=abc123def45",
+    )
+
+    args = provider.build_download_args(candidate, tmp_path)
+
+    assert args[args.index("-f") + 1] == "bestaudio/best"
+    assert "--extract-audio" not in args
+    assert "--audio-format" not in args
+    assert args[args.index("--print") + 1] == "after_move:filepath"
+    assert f"{tmp_path}/%(id)s.%(ext)s" in args
+    assert args[-1] == candidate.url
+
+
+def test_ytdlp_search_command_without_cookies(tmp_path, track):
+    args = YtDlpProvider(tmp_path).build_search_args(track)
 
     assert "--cookies" not in args
 
 
+def _search_payload(track, *, duration=216.0, video_id="abc123def45") -> str:
+    return json.dumps(
+        {
+            "entries": [
+                {
+                    "id": video_id,
+                    "title": track.title,
+                    "channel": track.artist,
+                    "duration": duration,
+                    "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+                }
+            ]
+        }
+    )
+
+
 async def test_ytdlp_acquire_returns_printed_path(tmp_path, track, monkeypatch):
-    provider = YtDlpProvider(tmp_path, timeout_s=42)
+    provider = YtDlpProvider(tmp_path, timeout_s=42, retry_backoff_s=0)
     captured: dict[str, object] = {}
 
     async def fake_run(args, timeout_s):
         captured["args"] = args
         captured["timeout_s"] = timeout_s
+        if args[-1].startswith("ytsearch"):
+            captured["search_args"] = args
+            return 0, _search_payload(track), ""
         template = Path(args[args.index("--output") + 1])
-        path = Path(str(template).replace("%(id)s", "abc").replace("%(ext)s", "m4a"))
+        path = Path(str(template).replace("%(id)s", "abc123def45").replace("%(ext)s", "webm"))
         path.write_bytes(b"downloaded audio")
         captured["path"] = path
         return 0, f"[youtube] extracting\n{path}\n", ""
 
+    async def fake_probe(path):
+        return AudioProbe(
+            codec="opus",
+            bitrate=160_000,
+            duration_s=216.0,
+            sample_rate=48_000,
+            size=2048,
+        )
+
     monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.probe_audio", fake_probe)
 
     result = await provider.acquire(track)
 
     assert result == captured["path"]
     assert captured["timeout_s"] == 42
-    assert "ytsearch1:Tame Impala - The Less I Know the Better" in captured["args"]
+    assert "ytsearch5:Tame Impala - The Less I Know the Better" in captured["search_args"]
 
 
 async def test_ytdlp_acquire_returns_none_on_failure(tmp_path, track, monkeypatch):
     async def fake_run(args, timeout_s):
-        return 1, "", "ERROR: video unavailable"
+        return 1, "", "ERROR: Sign in to confirm you're not a bot"
 
     monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
 
@@ -97,9 +149,15 @@ async def test_ytdlp_acquire_returns_none_on_failure(tmp_path, track, monkeypatc
 
 async def test_ytdlp_acquire_returns_none_for_missing_output(tmp_path, track, monkeypatch):
     async def fake_run(args, timeout_s):
+        if args[-1].startswith("ytsearch"):
+            return 0, _search_payload(track), ""
         return 0, f"{tmp_path}/missing.m4a\n", ""
 
+    async def fake_probe(path):
+        return None
+
     monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.probe_audio", fake_probe)
 
     assert await YtDlpProvider(tmp_path).acquire(track) is None
 

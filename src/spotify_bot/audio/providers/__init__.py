@@ -42,7 +42,17 @@ def build_providers(
             settings.streamrip_config,
             urls_for_track,
         ),
-        "ytdlp": lambda: YtDlpProvider(tmp_dir, settings.ytdlp_cookies_file),
+        "ytdlp": lambda: YtDlpProvider(
+            tmp_dir,
+            settings.ytdlp_cookies_file,
+            db=db,
+            search_results=settings.ytdlp_search_results,
+            full_info_top_n=settings.ytdlp_full_info_top_n,
+            min_score=settings.ytdlp_min_score,
+            duration_tolerance_s=settings.ytdlp_duration_tolerance_s,
+            search_cache_ttl_h=settings.ytdlp_search_cache_ttl_h,
+            negative_cache_ttl_h=settings.ytdlp_negative_cache_ttl_h,
+        ),
     }
     providers: list[AudioProvider] = []
     for name in settings.provider_order:

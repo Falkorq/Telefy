@@ -2,14 +2,42 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Protocol, runtime_checkable
 
-from ...models import Track
+from ...models import CandidateReport, MatchReason, Track
 
 AUDIO_EXTENSIONS: Final = frozenset(
     {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav", ".aiff", ".aif", ".webm"}
 )
+
+
+@dataclass(frozen=True, kw_only=True)
+class ProviderResult:
+    """A provider candidate plus the evidence needed for a match report."""
+
+    source: str
+    path: Path | None = None
+    reason: MatchReason = MatchReason.MATCHED
+    query: str | None = None
+    candidates: tuple[CandidateReport, ...] = ()
+    selected: CandidateReport | None = None
+    duration_diff_s: float | None = None
+    actual_codec: str | None = None
+    actual_bitrate: int | None = None
+    actual_duration_s: float | None = None
+    actual_sample_rate: int | None = None
+    search_ms: int | None = None
+    download_ms: int | None = None
+    probe_ms: int | None = None
+    http_status: int | None = None
+    fingerprint: str | None = None
+    cache_hit: bool = False
+
+    @property
+    def matched(self) -> bool:
+        return self.path is not None
 
 
 @runtime_checkable
@@ -21,6 +49,15 @@ class AudioProvider(Protocol):
     async def acquire(self, track: Track) -> Path | None:
         """Return a downloaded candidate path, or ``None`` when unavailable."""
         ...
+
+
+@runtime_checkable
+class ReportingAudioProvider(Protocol):
+    """Optional provider extension carrying candidate search evidence."""
+
+    name: str
+
+    async def acquire_result(self, track: Track) -> ProviderResult: ...
 
 
 def newest_audio_file(directory: Path) -> Path | None:

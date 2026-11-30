@@ -36,6 +36,7 @@ def test_analyze_file_reads_tags_and_stream_info(tmp_path):
     assert audio_file.duration_s == pytest.approx(1.04, abs=0.05)
     assert audio_file.codec == "MP3"
     assert audio_file.bitrate == 128_000
+    assert audio_file.sample_rate == 44_100
     assert audio_file.size == path.stat().st_size
     assert audio_file.source == "local"
     assert audio_file.deleted_at is None

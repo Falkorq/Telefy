@@ -1,21 +1,64 @@
-"""yt-dlp / YouTube provider."""
+"""yt-dlp / YouTube provider with candidate scoring before download."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
 import logging
+import re
 import shutil
 import tempfile
+import time
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, Final
 
-from ...models import Track
+from ...db import Database
+from ...models import CandidateReport, MatchReason, Track
+from ..probe import AudioProbe, probe_audio
 from ..transcode import run_command
-from .base import newest_audio_file
+from ..youtube_match import (
+    SCORING_VERSION,
+    CandidateSelection,
+    ScoredCandidate,
+    YouTubeCandidate,
+    candidate_query,
+    select_candidate,
+    with_details,
+)
+from .base import ProviderResult, newest_audio_file
 
 logger = logging.getLogger(__name__)
 
+MAX_FULL_INFO_PER_SEARCH: Final = 3
+MAX_DOWNLOAD_ATTEMPTS: Final = 3
+MIN_AUDIO_BYTES: Final = 1024
+_VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+@dataclass(frozen=True, kw_only=True)
+class _SearchOutcome:
+    candidates: list[YouTubeCandidate]
+    elapsed_ms: int
+    reason: MatchReason | None = None
+    http_status: int | None = None
+    cache_hit: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
+class _DownloadOutcome:
+    path: Path | None
+    reason: MatchReason | None = None
+    http_status: int | None = None
+    elapsed_ms: int = 0
+    probe_ms: int = 0
+    probe: AudioProbe | None = None
+
 
 class YtDlpProvider:
-    """Search YouTube with yt-dlp and return the downloaded candidate."""
+    """Search YouTube, score candidates, then download only a verified one."""
 
     name = "ytdlp"
 
@@ -24,62 +67,650 @@ class YtDlpProvider:
         tmp_dir: Path,
         cookies_file: Path | None = None,
         timeout_s: int = 180,
+        *,
+        db: Database | None = None,
+        search_results: int = 5,
+        full_info_top_n: int = 3,
+        min_score: float = 80.0,
+        duration_tolerance_s: float = 5.0,
+        search_cache_ttl_h: float = 24.0,
+        negative_cache_ttl_h: float = 6.0,
+        retry_backoff_s: float = 1.0,
     ) -> None:
         self.tmp_dir = Path(tmp_dir)
         self.cookies_file = Path(cookies_file) if cookies_file is not None else None
         self.timeout_s = timeout_s
+        self.db = db
+        self.search_results = max(1, min(20, search_results))
+        self.full_info_top_n = max(0, min(MAX_FULL_INFO_PER_SEARCH, full_info_top_n))
+        self.min_score = max(0.0, min(100.0, min_score))
+        self.duration_tolerance_s = max(3.0, min(8.0, duration_tolerance_s))
+        self.search_cache_ttl_h = max(0.0, search_cache_ttl_h)
+        self.negative_cache_ttl_h = max(0.0, negative_cache_ttl_h)
+        self.retry_backoff_s = max(0.0, retry_backoff_s)
+        self.fingerprint = (
+            f"{SCORING_VERSION}|n={self.search_results}|"
+            f"full={self.full_info_top_n}|min={self.min_score:g}|"
+            f"tol={self.duration_tolerance_s:g}|cookies={_cookie_signature(self.cookies_file)}"
+        )
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
-    def build_args(self, track: Track, output_dir: Path | None = None) -> list[str]:
-        """Build the documented yt-dlp command for one search query."""
+    # -- public API -----------------------------------------------------
+
+    async def acquire(self, track: Track) -> Path | None:
+        result = await self.acquire_result(track)
+        return result.path
+
+    async def acquire_result(self, track: Track) -> ProviderResult:
+        started = time.monotonic()
+        cached = await self._cached_negative(track)
+        if cached is not None:
+            return cached
+
+        query = candidate_query(track)
+        search = await self._search(track, query)
+        if search.reason is not None and not search.candidates:
+            return ProviderResult(
+                source=self.name,
+                reason=search.reason,
+                query=query,
+                search_ms=search.elapsed_ms,
+                http_status=search.http_status,
+                fingerprint=self.fingerprint,
+                cache_hit=search.cache_hit,
+            )
+
+        selection = select_candidate(
+            track,
+            search.candidates,
+            duration_tolerance_s=self.duration_tolerance_s,
+            min_score=self.min_score,
+        )
+        candidates, enrichment_ms = await self._enrich_missing_durations(
+            track, selection
+        )
+        if enrichment_ms:
+            selection = select_candidate(
+                track,
+                candidates,
+                duration_tolerance_s=self.duration_tolerance_s,
+                min_score=self.min_score,
+            )
+        search_ms = search.elapsed_ms + enrichment_ms
+
+        if selection.best is None or selection.reason is not None:
+            return ProviderResult(
+                source=self.name,
+                reason=selection.reason or MatchReason.BELOW_THRESHOLD,
+                query=query,
+                candidates=tuple(item.to_report() for item in selection.top),
+                search_ms=search_ms,
+                http_status=search.http_status,
+                fingerprint=self.fingerprint,
+                cache_hit=search.cache_hit,
+            )
+
+        return await self._download_ranked(
+            track,
+            query,
+            selection,
+            search_ms=search_ms,
+            started=started,
+            cache_hit=search.cache_hit,
+        )
+
+    # -- commands -------------------------------------------------------
+
+    def build_search_args(self, track: Track) -> list[str]:
+        """Build the flat ytsearch command (no download)."""
+        args = [
+            "yt-dlp",
+            "--flat-playlist",
+            "--dump-single-json",
+            "--no-progress",
+            "--no-warnings",
+            "--socket-timeout",
+            "20",
+        ]
+        if self.cookies_file is not None:
+            args.extend(["--cookies", str(self.cookies_file)])
+        args.append(f"ytsearch{self.search_results}:{candidate_query(track)}")
+        return args
+
+    def build_info_args(self, candidate: YouTubeCandidate) -> list[str]:
+        """Build the ``download=False`` full-info command for one candidate."""
+        args = [
+            "yt-dlp",
+            "--dump-single-json",
+            "--no-playlist",
+            "--no-progress",
+            "--no-warnings",
+            "--socket-timeout",
+            "20",
+        ]
+        if self.cookies_file is not None:
+            args.extend(["--cookies", str(self.cookies_file)])
+        args.append(candidate.url or _watch_url(candidate.video_id))
+        return args
+
+    def build_download_args(
+        self, candidate: YouTubeCandidate, output_dir: Path | None = None
+    ) -> list[str]:
+        """Build the native ``bestaudio`` download command."""
         directory = Path(output_dir) if output_dir is not None else self.tmp_dir
         args = [
             "yt-dlp",
             "--no-playlist",
             "--no-progress",
-            "--extract-audio",
-            "--audio-format",
-            "m4a",
-            "--audio-quality",
-            "0",
+            "-f",
+            "bestaudio/best",
             "--output",
             f"{directory}/%(id)s.%(ext)s",
             "--print",
             "after_move:filepath",
+            "--socket-timeout",
+            "30",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "3",
         ]
         if self.cookies_file is not None:
             args.extend(["--cookies", str(self.cookies_file)])
-        args.append(f"ytsearch1:{track.artist} - {track.title}")
+        args.append(candidate.url or _watch_url(candidate.video_id))
         return args
 
-    async def acquire(self, track: Track) -> Path | None:
-        work_dir = Path(tempfile.mkdtemp(prefix="ytdlp-", dir=self.tmp_dir))
-        args = self.build_args(track, work_dir)
-        try:
-            code, stdout, stderr = await run_command(args, self.timeout_s)
-        except OSError as exc:
-            logger.warning("yt-dlp could not start: %s", exc)
-            shutil.rmtree(work_dir, ignore_errors=True)
-            return None
+    def build_args(self, track: Track, output_dir: Path | None = None) -> list[str]:
+        """Compatibility alias: the command no longer downloads directly."""
+        del output_dir
+        return self.build_search_args(track)
 
+    # -- search and enrichment -----------------------------------------
+
+    async def _search(self, track: Track, query: str) -> _SearchOutcome:
+        cache_key = self._cache_key(query)
+        if self.db is not None:
+            cached = await self.db.get_search_cache(cache_key)
+            if cached is not None:
+                try:
+                    payload = json.loads(cached)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict):
+                    cached_candidates: list[YouTubeCandidate] = []
+                    for item in payload.get("candidates", []):
+                        if not isinstance(item, dict):
+                            continue
+                        candidate = _candidate_from_dict(item)
+                        if candidate is not None:
+                            cached_candidates.append(candidate)
+                    return _SearchOutcome(
+                        candidates=cached_candidates, elapsed_ms=0, cache_hit=True
+                    )
+
+        started = time.monotonic()
+        code, stdout, stderr = await self._run_with_retry(
+            self.build_search_args(track), min(60, self.timeout_s)
+        )
+        elapsed_ms = int((time.monotonic() - started) * 1000)
         if code != 0:
-            logger.warning("yt-dlp failed with code %s: %s", code, stderr.strip())
-            shutil.rmtree(work_dir, ignore_errors=True)
-            return None
-
-        lines = [line.strip() for line in stdout.splitlines() if line.strip()]
-        if lines:
-            candidate = Path(lines[-1])
-            if not candidate.is_absolute():
-                candidate = work_dir / candidate
-            if candidate.exists():
-                return candidate
-
-        fallback = newest_audio_file(work_dir)
-        if fallback is None:
-            logger.warning(
-                "yt-dlp produced no audio file for %s - %s", track.artist, track.title
+            reason, http_status = classify_ytdlp_error(stderr, code)
+            return _SearchOutcome(
+                candidates=[],
+                elapsed_ms=elapsed_ms,
+                reason=reason,
+                http_status=http_status,
             )
-            shutil.rmtree(work_dir, ignore_errors=True)
+
+        payload = _parse_json(stdout)
+        candidates = _parse_candidates(payload) if payload is not None else []
+        if self.db is not None and candidates:
+            await self.db.set_search_cache(
+                cache_key,
+                json.dumps(
+                    {
+                        "version": SCORING_VERSION,
+                        "candidates": [_candidate_to_dict(item) for item in candidates],
+                    },
+                    ensure_ascii=False,
+                ),
+                self.search_cache_ttl_h,
+            )
+        return _SearchOutcome(candidates=candidates, elapsed_ms=elapsed_ms)
+
+    async def _enrich_missing_durations(
+        self, track: Track, selection: CandidateSelection
+    ) -> tuple[list[YouTubeCandidate], int]:
+        del track
+        candidates = [item.candidate for item in selection.ranked]
+        if self.full_info_top_n <= 0:
+            return candidates, 0
+
+        pending = [item for item in selection.ranked if item.candidate.duration_s is None][
+            : self.full_info_top_n
+        ]
+        if not pending:
+            return candidates, 0
+
+        started = time.monotonic()
+        by_id = {item.candidate.video_id: item.candidate for item in selection.ranked}
+        for item in pending:
+            details = await self._full_info(item.candidate)
+            if details is None:
+                continue
+            by_id[item.candidate.video_id] = with_details(item.candidate, details)
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        return [by_id[item.video_id] for item in candidates], elapsed_ms
+
+    async def _full_info(
+        self, candidate: YouTubeCandidate
+    ) -> dict[str, object] | None:
+        code, stdout, stderr = await self._run_with_retry(
+            self.build_info_args(candidate), min(60, self.timeout_s)
+        )
+        if code != 0:
+            reason, _ = classify_ytdlp_error(stderr, code)
+            logger.info(
+                "yt-dlp full info failed for %s: %s (%s)",
+                candidate.video_id,
+                reason.value,
+                stderr.strip()[:300],
+            )
             return None
-        return fallback
+        payload = _parse_json(stdout)
+        if not isinstance(payload, dict):
+            return None
+        return payload
+
+    # -- download -------------------------------------------------------
+
+    async def _download_ranked(
+        self,
+        track: Track,
+        query: str,
+        selection: CandidateSelection,
+        *,
+        search_ms: int,
+        started: float,
+        cache_hit: bool = False,
+    ) -> ProviderResult:
+        accepted = [item for item in selection.ranked if item.accepted][
+            :MAX_DOWNLOAD_ATTEMPTS
+        ]
+        download_started = time.monotonic()
+        failure: MatchReason | None = None
+        http_status: int | None = None
+        failed: dict[str, str] = {}
+
+        for item in accepted:
+            outcome = await self._download_one(track, item)
+            if outcome.path is not None:
+                download_ms = int((time.monotonic() - download_started) * 1000)
+                probe = outcome.probe
+                return ProviderResult(
+                    source=self.name,
+                    path=outcome.path,
+                    reason=MatchReason.MATCHED,
+                    query=query,
+                    candidates=_reports_with_failures(selection, failed),
+                    selected=item.to_report(),
+                    duration_diff_s=_duration_diff(
+                        track, probe.duration_s if probe is not None else None
+                    ),
+                    actual_codec=probe.codec if probe is not None else None,
+                    actual_bitrate=probe.bitrate if probe is not None else None,
+                    actual_duration_s=probe.duration_s if probe is not None else None,
+                    actual_sample_rate=probe.sample_rate if probe is not None else None,
+                    fingerprint=self.fingerprint,
+                    search_ms=search_ms,
+                    download_ms=download_ms,
+                    probe_ms=outcome.probe_ms,
+                    http_status=outcome.http_status,
+                    cache_hit=cache_hit,
+                )
+            failure = _prefer_failure(failure, outcome.reason)
+            http_status = outcome.http_status or http_status
+            failed[item.candidate.video_id] = (
+                outcome.reason or MatchReason.DOWNLOAD_FAILED
+            ).value
+
+        download_ms = int((time.monotonic() - download_started) * 1000)
+        del started
+        return ProviderResult(
+            source=self.name,
+            reason=failure or MatchReason.DOWNLOAD_FAILED,
+            query=query,
+            candidates=_reports_with_failures(selection, failed),
+            search_ms=search_ms,
+            download_ms=download_ms,
+            http_status=http_status,
+            fingerprint=self.fingerprint,
+            cache_hit=cache_hit,
+        )
+
+    async def _download_one(
+        self,
+        track: Track,
+        item: ScoredCandidate,
+    ) -> _DownloadOutcome:
+        work_dir = Path(tempfile.mkdtemp(prefix="ytdlp-", dir=self.tmp_dir))
+        started = time.monotonic()
+        try:
+            code, stdout, stderr = await self._run_with_retry(
+                self.build_download_args(item.candidate, work_dir), self.timeout_s
+            )
+            if code != 0:
+                reason, http_status = classify_ytdlp_error(stderr, code)
+                logger.warning(
+                    "yt-dlp download failed for %s: %s (%s)",
+                    item.candidate.video_id,
+                    reason.value,
+                    stderr.strip()[:300],
+                )
+                return _DownloadOutcome(
+                    path=None,
+                    reason=reason,
+                    http_status=http_status,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
+
+            lines = [line.strip() for line in stdout.splitlines() if line.strip()]
+            candidate_path: Path | None = None
+            if lines:
+                candidate_path = Path(lines[-1])
+                if not candidate_path.is_absolute():
+                    candidate_path = work_dir / candidate_path
+            if candidate_path is None or not candidate_path.exists():
+                candidate_path = newest_audio_file(work_dir)
+            if candidate_path is None:
+                return _DownloadOutcome(
+                    path=None,
+                    reason=MatchReason.DOWNLOAD_FAILED,
+                    elapsed_ms=int((time.monotonic() - started) * 1000),
+                )
+
+            probe_started = time.monotonic()
+            probe = await probe_audio(candidate_path)
+            probe_ms = int((time.monotonic() - probe_started) * 1000)
+            if probe is None or probe.duration_s is None:
+                candidate_path.unlink(missing_ok=True)
+                return _DownloadOutcome(
+                    path=None,
+                    reason=MatchReason.DOWNLOAD_FAILED,
+                    elapsed_ms=probe_ms,
+                    probe_ms=probe_ms,
+                )
+            if (probe.size or 0) < MIN_AUDIO_BYTES:
+                candidate_path.unlink(missing_ok=True)
+                return _DownloadOutcome(
+                    path=None,
+                    reason=MatchReason.DOWNLOAD_FAILED,
+                    elapsed_ms=probe_ms,
+                    probe_ms=probe_ms,
+                )
+
+            actual_diff = _duration_diff(track, probe.duration_s)
+            if actual_diff is not None and actual_diff > self.duration_tolerance_s:
+                candidate_path.unlink(missing_ok=True)
+                return _DownloadOutcome(
+                    path=None,
+                    reason=MatchReason.DURATION_MISMATCH,
+                    elapsed_ms=probe_ms,
+                    probe_ms=probe_ms,
+                )
+            return _DownloadOutcome(
+                path=candidate_path,
+                reason=MatchReason.MATCHED,
+                elapsed_ms=probe_ms,
+                probe_ms=probe_ms,
+                probe=probe,
+            )
+        finally:
+            if not any(work_dir.glob("*")):
+                shutil.rmtree(work_dir, ignore_errors=True)
+
+    # -- cache ----------------------------------------------------------
+
+    async def _cached_negative(self, track: Track) -> ProviderResult | None:
+        if self.db is None or self.negative_cache_ttl_h <= 0:
+            return None
+        report = await self.db.get_match_report(track.spotify_id)
+        if report is None or report.status != "missing":
+            return None
+        if report.reason_code not in {
+            MatchReason.NO_CANDIDATES,
+            MatchReason.BELOW_THRESHOLD,
+            MatchReason.DURATION_MISMATCH,
+            MatchReason.DOWNLOAD_FAILED,
+            MatchReason.BOT_CHECK,
+            MatchReason.GEO_BLOCKED,
+            MatchReason.AGE_RESTRICTED,
+        }:
+            return None
+        if report.fingerprint != self.fingerprint:
+            return None
+        try:
+            updated = datetime.fromisoformat(report.updated_at)
+        except ValueError:
+            return None
+        if updated.tzinfo is None:
+            updated = updated.replace(tzinfo=UTC)
+        age_h = (datetime.now(UTC) - updated).total_seconds() / 3600.0
+        if age_h > self.negative_cache_ttl_h:
+            return None
+        return ProviderResult(
+            source=self.name,
+            reason=report.reason_code,
+            query=report.query,
+            candidates=report.candidates,
+            search_ms=0,
+            download_ms=0,
+            http_status=report.http_status,
+            fingerprint=self.fingerprint,
+            cache_hit=True,
+        )
+
+    def _cache_key(self, query: str) -> str:
+        digest = hashlib.sha256(
+            f"{self.fingerprint}|{query}".encode()
+        ).hexdigest()
+        return f"ytsearch:{digest}"
+
+    async def _run_with_retry(
+        self, args: list[str], timeout_s: int
+    ) -> tuple[int, str, str]:
+        last: tuple[int, str, str] = (1, "", "")
+        for attempt in range(2):
+            try:
+                last = await run_command(args, timeout_s)
+            except OSError as exc:
+                logger.warning("yt-dlp could not start: %s", exc)
+                return 127, "", str(exc)
+            code, _, stderr = last
+            if code == 0:
+                return last
+            reason, http_status = classify_ytdlp_error(stderr, code)
+            if http_status == 403 or reason in {
+                MatchReason.BOT_CHECK,
+                MatchReason.GEO_BLOCKED,
+                MatchReason.AGE_RESTRICTED,
+            }:
+                return last
+            if attempt == 0 and self.retry_backoff_s > 0:
+                await asyncio.sleep(self.retry_backoff_s)
+        return last
+
+
+def classify_ytdlp_error(
+    stderr: str, returncode: int
+) -> tuple[MatchReason, int | None]:
+    """Map yt-dlp stderr to a stable reason code and optional HTTP status."""
+    text = (stderr or "").casefold()
+    if "confirm you're not a bot" in text or "sign in to confirm" in text:
+        return MatchReason.BOT_CHECK, _http_status(text)
+    if "age-restricted" in text or "confirm your age" in text:
+        return MatchReason.AGE_RESTRICTED, _http_status(text)
+    if (
+        "not available in your country" in text
+        or "geo restricted" in text
+        or "blocked it in your country" in text
+    ):
+        return MatchReason.GEO_BLOCKED, _http_status(text)
+    if returncode == 124:
+        return MatchReason.DOWNLOAD_FAILED, None
+    return MatchReason.DOWNLOAD_FAILED, _http_status(text)
+
+
+def _http_status(text: str) -> int | None:
+    match = re.search(r"http error (\d{3})", text)
+    if match is None:
+        match = re.search(r"\b(\d{3})\b", text)
+    if match is None:
+        return None
+    value = int(match.group(1))
+    return value if 100 <= value <= 599 else None
+
+
+def _parse_json(stdout: str) -> dict[str, Any] | None:
+    text = stdout.strip()
+    if not text:
+        return None
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        return payload
+    for line in reversed(text.splitlines()):
+        try:
+            value = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _parse_candidates(payload: dict[str, Any]) -> list[YouTubeCandidate]:
+    raw_entries = payload.get("entries")
+    entries: list[Any]
+    if isinstance(raw_entries, list):
+        entries = raw_entries
+    elif payload.get("id"):
+        entries = [payload]
+    else:
+        return []
+    candidates: list[YouTubeCandidate] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("_type") in {"playlist", "multi_video"}:
+            continue
+        candidate = _candidate_from_dict(entry)
+        if candidate is not None:
+            candidates.append(candidate)
+    return candidates
+
+
+def _candidate_from_dict(value: dict[str, Any]) -> YouTubeCandidate | None:
+    video_id = value.get("id")
+    if not isinstance(video_id, str) or _VIDEO_ID_RE.fullmatch(video_id) is None:
+        return None
+    title = value.get("title") or value.get("fulltitle") or ""
+    if not isinstance(title, str) or not title.strip():
+        return None
+    url = value.get("webpage_url") or value.get("url")
+    if not isinstance(url, str) or not url.startswith("http"):
+        url = _watch_url(video_id)
+    return YouTubeCandidate(
+        video_id=video_id,
+        title=title,
+        channel=_str_or_none(value.get("channel")),
+        uploader=_str_or_none(value.get("uploader")),
+        duration_s=_float_or_none(value.get("duration")),
+        description=_str_or_none(value.get("description")),
+        live_status=_str_or_none(value.get("live_status")),
+        channel_verified=bool(value.get("channel_is_verified", False)),
+        url=url,
+    )
+
+
+def _candidate_to_dict(candidate: YouTubeCandidate) -> dict[str, Any]:
+    return {
+        "id": candidate.video_id,
+        "title": candidate.title,
+        "channel": candidate.channel,
+        "uploader": candidate.uploader,
+        "duration": candidate.duration_s,
+        "description": candidate.description,
+        "live_status": candidate.live_status,
+        "channel_is_verified": candidate.channel_verified,
+        "webpage_url": candidate.url,
+    }
+
+
+def _duration_diff(track: Track, candidate_duration: float | None) -> float | None:
+    if track.duration_ms is None or candidate_duration is None:
+        return None
+    return abs(track.duration_ms / 1000.0 - candidate_duration)
+
+
+def _watch_url(video_id: str) -> str:
+    return f"https://www.youtube.com/watch?v={video_id}"
+
+
+def _cookie_signature(path: Path | None) -> str:
+    if path is None:
+        return "none"
+    try:
+        stat = path.stat()
+    except OSError:
+        return "missing"
+    return f"{stat.st_mtime_ns}:{stat.st_size}"
+
+
+def _str_or_none(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _float_or_none(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+_FAILURE_PRIORITY: Final = {
+    MatchReason.BOT_CHECK: 0,
+    MatchReason.AGE_RESTRICTED: 1,
+    MatchReason.GEO_BLOCKED: 2,
+    MatchReason.DURATION_MISMATCH: 3,
+    MatchReason.DOWNLOAD_FAILED: 4,
+}
+
+
+def _prefer_failure(
+    current: MatchReason | None, new: MatchReason | None
+) -> MatchReason | None:
+    if new is None:
+        return current
+    if current is None:
+        return new
+    return (
+        current
+        if _FAILURE_PRIORITY.get(current, 99) <= _FAILURE_PRIORITY.get(new, 99)
+        else new
+    )
+
+
+def _reports_with_failures(
+    selection: CandidateSelection, failed: dict[str, str]
+) -> tuple[CandidateReport, ...]:
+    reports: list[CandidateReport] = []
+    for item in selection.top:
+        report = item.to_report()
+        rejected = failed.get(report.video_id)
+        reports.append(replace(report, rejected=rejected) if rejected else report)
+    return tuple(reports)

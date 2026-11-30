@@ -191,7 +191,7 @@ class PublishService:
                 raise PublishPaused("публикация приостановлена")
 
             track = await self._resolve_track(job)
-            audio_source = await self._resolve_audio(job, track)
+            audio_source, audio_source_name = await self._resolve_audio(job, track)
             post_key = (
                 f"spotify:{track.spotify_id}"
                 if track.spotify_id
@@ -221,7 +221,7 @@ class PublishService:
                     replace(
                         final_file,
                         matched_spotify_id=track.spotify_id or None,
-                        source="local",
+                        source=audio_source_name,
                     )
                 )
 
@@ -690,7 +690,6 @@ class PublishService:
             replace(
                 final_file,
                 matched_spotify_id=track.spotify_id or None,
-                source="local",
                 deleted_at=utcnow_iso(),
             )
         )
@@ -722,7 +721,7 @@ class PublishService:
             f"job {job.id} has neither a Spotify track nor a file"
         )
 
-    async def _resolve_audio(self, job: Job, track: Track) -> Path:
+    async def _resolve_audio(self, job: Job, track: Track) -> tuple[Path, str]:
         if job.file_path is not None:
             path = Path(job.file_path)
             if not path.is_file():
@@ -735,7 +734,7 @@ class PublishService:
                         "audio duration is "
                         f"{diff:.1f}s off from Spotify (max {MAX_DURATION_DIFF_S:.0f}s)"
                     )
-            return path
+            return path, file.source or "manual"
 
         acquired = await self.acquirer.acquire(track)
         if acquired is None:
@@ -746,7 +745,7 @@ class PublishService:
         path = Path(acquired.path)
         if not path.is_file():
             raise PublishError(f"acquired audio disappeared: {path}")
-        return path
+        return path, acquired.file.source or "unknown"
 
     def _keep_audio(self, post_key: str, transcoded: Path) -> Path:
         if not self.settings.keep_audio:

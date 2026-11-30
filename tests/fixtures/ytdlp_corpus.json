@@ -1,0 +1,115 @@
+[
+  {
+    "name": "exact",
+    "track": {
+      "title": "The Less I Know the Better",
+      "artist": "Tame Impala",
+      "duration_ms": 216000
+    },
+    "candidates": [
+      {
+        "video_id": "exact000001",
+        "title": "Tame Impala - The Less I Know the Better",
+        "channel": "Tame Impala",
+        "duration_s": 216.0
+      }
+    ],
+    "expected": "exact000001"
+  },
+  {
+    "name": "official topic",
+    "track": {
+      "title": "One More Time",
+      "artist": "Daft Punk",
+      "duration_ms": 320000
+    },
+    "candidates": [
+      {
+        "video_id": "topic000001",
+        "title": "Daft Punk - One More Time (Official Audio)",
+        "channel": "Daft Punk - Topic",
+        "duration_s": 320.0
+      }
+    ],
+    "expected": "topic000001"
+  },
+  {
+    "name": "cover first, original second",
+    "track": {
+      "title": "Dreams",
+      "artist": "Fleetwood Mac",
+      "duration_ms": 257000
+    },
+    "candidates": [
+      {
+        "video_id": "cover000001",
+        "title": "Dreams (Cover)",
+        "channel": "Cover Band",
+        "duration_s": 257.0
+      },
+      {
+        "video_id": "orig0000001",
+        "title": "Fleetwood Mac - Dreams (Official Audio)",
+        "channel": "Fleetwood Mac",
+        "duration_s": 257.0
+      }
+    ],
+    "expected": "orig0000001"
+  },
+  {
+    "name": "live first, studio second",
+    "track": {
+      "title": "Everlong",
+      "artist": "Foo Fighters",
+      "duration_ms": 250000
+    },
+    "candidates": [
+      {
+        "video_id": "live0000001",
+        "title": "Everlong (Live at Wembley)",
+        "channel": "Foo Fighters",
+        "duration_s": 250.0
+      },
+      {
+        "video_id": "studio00001",
+        "title": "Foo Fighters - Everlong (Official Audio)",
+        "channel": "Foo Fighters",
+        "duration_s": 250.0
+      }
+    ],
+    "expected": "studio00001"
+  },
+  {
+    "name": "wrong duration first",
+    "track": {
+      "title": "Around the World",
+      "artist": "Daft Punk",
+      "duration_ms": 429000
+    },
+    "candidates": [
+      {
+        "video_id": "long0000001",
+        "title": "Daft Punk - Around the World (Extended Mix)",
+        "channel": "Daft Punk",
+        "duration_s": 600.0
+      },
+      {
+        "video_id": "right000001",
+        "title": "Daft Punk - Around the World",
+        "channel": "Daft Punk",
+        "duration_s": 429.0
+      }
+    ],
+    "expected": "right000001"
+  },
+  {
+    "name": "empty",
+    "track": {
+      "title": "No Such Song",
+      "artist": "Nobody",
+      "duration_ms": 180000
+    },
+    "candidates": [],
+    "expected": null
+  }
+]

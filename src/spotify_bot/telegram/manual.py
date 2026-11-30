@@ -185,7 +185,16 @@ class ManualIngest:
     ) -> tuple[Track | None, Path | None]:
         """Resolve Spotify metadata and optionally download the attached file."""
         if link_id is not None:
-            linked = await self.spotify.get_track(link_id)
+            linked: Track | None
+            try:
+                linked = await self.spotify.get_track(link_id)
+            except Exception:
+                linked = await self.db.get_track(link_id)
+                if linked is None:
+                    raise
+                logger.warning(
+                    "Spotify metadata unavailable; using cached track %s", link_id
+                )
             # The manual job has a foreign key to tracks.
             await self.db.upsert_track(linked)
             linked_file = (

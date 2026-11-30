@@ -12,7 +12,7 @@ from spotify_bot.models import Collection, Track, TrackSource
 
 @pytest.mark.asyncio
 async def test_migration_two_creates_collections_table(db: Database) -> None:
-    assert await db.scalar("select max(version) from schema_version") == 3
+    assert await db.scalar("select max(version) from schema_version") == 5
     indexes = {
         row["name"] for row in await db.fetch_all("pragma index_list(collections)")
     }
@@ -42,10 +42,43 @@ async def test_migration_three_adds_revision_to_existing_database(tmp_path) -> N
 
         await db.migrate()
 
-        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 3
+        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 5
         assert await db.scalar(
             "SELECT revision FROM collections WHERE id='old'"
         ) == 0
+    finally:
+        await db.close()
+
+
+@pytest.mark.asyncio
+async def test_migration_repairs_version_four_without_storage(tmp_path) -> None:
+    db = Database(tmp_path / "broken-v4.db")
+    await db.connect()
+    try:
+        for statement in MIGRATION_1.split(";"):
+            if statement.strip():
+                async with db.connection.execute(statement):
+                    pass
+        for version in (1, 2, 3, 4):
+            await db.connection.execute(
+                "INSERT INTO schema_version (version, applied_at) "
+                "VALUES (?, '2024-01-01T00:00:00+00:00')",
+                (version,),
+            )
+        await db.connection.commit()
+
+        await db.migrate()
+
+        assert await db.scalar("SELECT MAX(version) FROM schema_version") == 5
+        tables = {
+            row["name"]
+            for row in await db.fetch_all(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert {"match_reports", "search_cache"} <= tables
+        files = {row["name"] for row in await db.fetch_all("pragma table_info(files)")}
+        assert "sample_rate" in files
     finally:
         await db.close()
 

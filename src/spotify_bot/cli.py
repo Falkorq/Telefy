@@ -154,7 +154,12 @@ def build_context() -> CliContext:
     providers = build_providers(
         db, settings, settings.state_dir / "tmp", urls_for_track
     )
-    acquirer = AudioAcquirer(db, providers, settings.inbox_dir)
+    acquirer = AudioAcquirer(
+        db,
+        providers,
+        settings.inbox_dir,
+        ytdlp_duration_tolerance_s=settings.ytdlp_duration_tolerance_s,
+    )
     return CliContext(
         settings=settings,
         db=db,
@@ -442,6 +447,7 @@ def _coverage_json(
         "posted": report.posted,
         "missing": [_missing_json(item) for item in report.missing],
         "csv_path": str(csv_path) if csv_path is not None else None,
+        "match_metrics": _metrics_json(report),
     }
 
 
@@ -456,9 +462,45 @@ def _missing_json(item: MissingTrack) -> dict[str, Any]:
         "duration_ms": item.duration_ms,
         "spotify_url": item.spotify_url,
         "reason": item.reason,
+        "reason_code": item.reason_code,
         "top_candidate_path": item.top_candidate_path,
         "top_candidate_score": item.top_candidate_score,
         "duration_diff_s": item.duration_diff_s,
+        "query": item.query,
+        "attempted_sources": list(item.attempted_sources),
+        "top_candidates": [candidate.to_dict() for candidate in item.candidates],
+        "source": item.source,
+        "actual": {
+            "codec": item.actual_codec,
+            "bitrate": item.actual_bitrate,
+            "duration_s": item.actual_duration_s,
+            "sample_rate": item.actual_sample_rate,
+        },
+    }
+
+
+def _metrics_json(report: CoverageReport) -> dict[str, Any] | None:
+    metrics = report.metrics
+    if metrics is None:
+        return None
+    return {
+        "attempted": metrics.attempted,
+        "matched": metrics.matched,
+        "missing": metrics.missing,
+        "match_rate": round(metrics.match_rate, 3),
+        "missing_rate": round(metrics.missing_rate, 3),
+        "wrong_match_rate": metrics.wrong_match_rate,
+        "reason_counts": metrics.reason_counts,
+        "http_403": metrics.http_403,
+        "http_429": metrics.http_429,
+        "search_ms": {
+            "p50": metrics.p50_search_ms,
+            "p95": metrics.p95_search_ms,
+        },
+        "download_ms": {
+            "p50": metrics.p50_download_ms,
+            "p95": metrics.p95_download_ms,
+        },
     }
 
 

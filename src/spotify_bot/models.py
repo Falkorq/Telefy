@@ -2,14 +2,16 @@
 
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 CollectionType = Literal["liked", "playlist", "manual"]
 CollectionKind = Literal["liked", "playlist"]
 JobKind = Literal["backfill", "steady", "manual"]
 JobStatus = Literal["pending", "processing", "missing", "failed", "cancelled", "done"]
 ManualIngestStatus = Literal["queued", "posted", "duplicate", "failed"]
+MatchStatus = Literal["matched", "missing"]
 
 
 def utcnow_iso() -> str:
@@ -77,6 +79,7 @@ class AudioFile:
     duration_s: float | None = None
     codec: str | None = None
     bitrate: int | None = None
+    sample_rate: int | None = None
     size: int | None = None
     source: str | None = None
     created_at: str = field(default_factory=utcnow_iso)
@@ -127,3 +130,137 @@ class ManualIngest:
     raw_chat_id: int | None = None
     raw_message_id: int | None = None
     created_at: str = field(default_factory=utcnow_iso)
+
+
+class MatchReason(StrEnum):
+    """Stable reason codes written to ``match_reports`` and owner reports."""
+
+    MATCHED = "matched"
+    NO_CANDIDATES = "no_candidates"
+    BELOW_THRESHOLD = "below_threshold"
+    DURATION_MISMATCH = "duration_mismatch"
+    DOWNLOAD_FAILED = "download_failed"
+    BOT_CHECK = "bot_check"
+    GEO_BLOCKED = "geo_blocked"
+    AGE_RESTRICTED = "age_restricted"
+
+
+NEGATIVE_MATCH_REASONS = frozenset(
+    {
+        MatchReason.NO_CANDIDATES,
+        MatchReason.BELOW_THRESHOLD,
+        MatchReason.DURATION_MISMATCH,
+        MatchReason.DOWNLOAD_FAILED,
+        MatchReason.BOT_CHECK,
+        MatchReason.GEO_BLOCKED,
+        MatchReason.AGE_RESTRICTED,
+    }
+)
+
+
+@dataclass(frozen=True, kw_only=True)
+class CandidateReport:
+    """One YouTube search candidate as shown in a missing report."""
+
+    video_id: str
+    title: str
+    channel: str | None = None
+    duration_s: float | None = None
+    score: float | None = None
+    rejected: str | None = None
+    url: str | None = None
+    signals: tuple[str, ...] = ()
+    penalties: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "video_id": self.video_id,
+            "title": self.title,
+            "channel": self.channel,
+            "duration_s": self.duration_s,
+            "score": self.score,
+            "rejected": self.rejected,
+            "url": self.url,
+            "signals": list(self.signals),
+            "penalties": list(self.penalties),
+        }
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "CandidateReport":
+        return cls(
+            video_id=str(value.get("video_id") or ""),
+            title=str(value.get("title") or ""),
+            channel=_optional_str(value.get("channel")),
+            duration_s=_optional_float(value.get("duration_s")),
+            score=_optional_float(value.get("score")),
+            rejected=_optional_str(value.get("rejected")),
+            url=_optional_str(value.get("url")),
+            signals=tuple(str(item) for item in value.get("signals") or ()),
+            penalties=tuple(str(item) for item in value.get("penalties") or ()),
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class MatchReport:
+    """Durable outcome of one acquisition attempt for a Spotify track."""
+
+    spotify_id: str
+    status: MatchStatus
+    reason_code: MatchReason
+    query: str | None = None
+    attempted_sources: tuple[str, ...] = ()
+    candidates: tuple[CandidateReport, ...] = ()
+    source: str | None = None
+    duration_diff_s: float | None = None
+    actual_codec: str | None = None
+    actual_bitrate: int | None = None
+    actual_duration_s: float | None = None
+    actual_sample_rate: int | None = None
+    search_ms: int | None = None
+    download_ms: int | None = None
+    probe_ms: int | None = None
+    http_status: int | None = None
+    fingerprint: str | None = None
+    created_at: str = field(default_factory=utcnow_iso)
+    updated_at: str = field(default_factory=utcnow_iso)
+
+    def to_dict(self, *, include_timestamps: bool = True) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "spotify_id": self.spotify_id,
+            "status": self.status,
+            "reason_code": self.reason_code.value,
+            "query": self.query,
+            "attempted_sources": list(self.attempted_sources),
+            "candidates": [item.to_dict() for item in self.candidates[:3]],
+            "source": self.source,
+            "duration_diff_s": self.duration_diff_s,
+            "actual": {
+                "codec": self.actual_codec,
+                "bitrate": self.actual_bitrate,
+                "duration_s": self.actual_duration_s,
+                "sample_rate": self.actual_sample_rate,
+            },
+            "timings": {
+                "search_ms": self.search_ms,
+                "download_ms": self.download_ms,
+                "probe_ms": self.probe_ms,
+            },
+            "http_status": self.http_status,
+        }
+        if include_timestamps:
+            payload["created_at"] = self.created_at
+            payload["updated_at"] = self.updated_at
+        return payload
+
+
+def _optional_str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _optional_float(value: object) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return float(str(value))
+    except (TypeError, ValueError):
+        return None

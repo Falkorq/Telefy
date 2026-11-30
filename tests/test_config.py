@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from pydantic import SecretStr
+import pytest
+from pydantic import SecretStr, ValidationError
 
 from spotify_bot.config import Settings
 
@@ -100,7 +101,29 @@ def test_defaults_and_secrets():
     assert s.coverage_target == 85
     assert s.keep_audio is True
     assert s.odesli_enabled is True
+    assert s.ytdlp_search_results == 5
+    assert s.ytdlp_full_info_top_n == 3
+    assert s.ytdlp_min_score == 80.0
+    assert s.ytdlp_search_cache_ttl_h == 24.0
+    assert s.ytdlp_negative_cache_ttl_h == 6.0
+    assert s.ytdlp_duration_tolerance_s == 5.0
     assert s.tz == "Europe/Moscow"
     assert s.log_level == "INFO"
     assert s.spotify_refresh_token == SecretStr("")
     assert "super-secret-value" not in repr(s)
+
+
+def test_ytdlp_duration_tolerance_is_bounded():
+    values = {
+        "tg_bot_token": "x",
+        "tg_channel_id": 100,
+        "tg_test_channel_id": 200,
+        "tg_owner_id": 1,
+        "spotify_client_id": "cid",
+        "spotify_client_secret": "sec",
+        "_env_file": None,
+    }
+    with pytest.raises(ValidationError):
+        Settings(**values, ytdlp_duration_tolerance_s=9)
+    with pytest.raises(ValidationError):
+        Settings(**values, ytdlp_search_results=0)

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from spotify_bot.audio.probe import AudioProbe
+from spotify_bot.audio.providers.base import ProviderResult
 from spotify_bot.audio.service import AcquiredAudio, AudioAcquirer
-from spotify_bot.models import AudioFile
+from spotify_bot.models import AudioFile, CandidateReport, MatchReason
 
 
 class FakeProvider:
@@ -197,3 +199,132 @@ async def test_acquirer_returns_none_when_nothing_matches(db, track, tmp_path):
     acquirer = AudioAcquirer(db, [FakeProvider()], tmp_path)
 
     assert await acquirer.acquire(track) is None
+
+    report = await db.get_match_report(track.spotify_id)
+    assert report is not None
+    assert report.status == "missing"
+    assert report.reason_code is MatchReason.NO_CANDIDATES
+    assert report.attempted_sources == ("fake",)
+
+
+class ReportedProvider:
+    """Provider double implementing the optional reporting extension."""
+
+    name = "ytdlp"
+    timeout_s = 1
+
+    def __init__(self, path: Path, *, reason: MatchReason = MatchReason.MATCHED):
+        self.path = path
+        self.reason = reason
+
+    async def acquire(self, track):
+        return self.path if self.reason is MatchReason.MATCHED else None
+
+    async def acquire_result(self, track):
+        candidate = CandidateReport(
+            video_id="abc123def45",
+            title=track.title,
+            channel=track.artist,
+            duration_s=216.0,
+            score=99.0,
+            url="https://www.youtube.com/watch?v=abc123def45",
+        )
+        return ProviderResult(
+            source=self.name,
+            path=self.path if self.reason is MatchReason.MATCHED else None,
+            reason=self.reason,
+            query=f"{track.artist} - {track.title}",
+            candidates=(candidate,),
+            selected=candidate if self.reason is MatchReason.MATCHED else None,
+            duration_diff_s=0.0,
+            actual_codec="opus" if self.reason is MatchReason.MATCHED else None,
+            actual_bitrate=160_000 if self.reason is MatchReason.MATCHED else None,
+            actual_duration_s=216.0 if self.reason is MatchReason.MATCHED else None,
+            actual_sample_rate=48_000 if self.reason is MatchReason.MATCHED else None,
+            search_ms=120,
+            download_ms=500,
+            probe_ms=20,
+            fingerprint="ytmatch-v1|test",
+        )
+
+
+async def test_acquirer_accepts_reported_candidate_without_tags(
+    db, track, tmp_path, monkeypatch
+):
+    await db.upsert_track(track)
+    candidate = tmp_path / "download.webm"
+    candidate.write_bytes(b"audio")
+
+    async def probe(path):
+        return AudioProbe(
+            codec="opus",
+            bitrate=160_000,
+            duration_s=216.0,
+            sample_rate=48_000,
+            size=2048,
+        )
+
+    monkeypatch.setattr("spotify_bot.audio.service.probe_audio", probe)
+    acquirer = AudioAcquirer(
+        db,
+        [ReportedProvider(candidate)],
+        tmp_path,
+        ytdlp_duration_tolerance_s=5.0,
+    )
+
+    result = await acquirer.acquire(track)
+
+    assert result is not None
+    assert result.path == candidate
+    assert result.file.codec == "opus"
+    assert result.file.bitrate == 160_000
+    assert result.file.sample_rate == 48_000
+    assert result.file.source == "ytdlp"
+    report = await db.get_match_report(track.spotify_id)
+    assert report is not None
+    assert report.status == "matched"
+    assert report.source == "ytdlp"
+    assert report.actual_sample_rate == 48_000
+    assert report.candidates[0].video_id == "abc123def45"
+
+
+async def test_acquirer_rejects_reported_candidate_outside_ytdlp_tolerance(
+    db, track, tmp_path, monkeypatch
+):
+    candidate = tmp_path / "download.webm"
+    candidate.write_bytes(b"audio")
+
+    async def probe(path):
+        return AudioProbe(
+            codec="opus",
+            bitrate=160_000,
+            duration_s=223.0,
+            sample_rate=48_000,
+            size=2048,
+        )
+
+    monkeypatch.setattr("spotify_bot.audio.service.probe_audio", probe)
+    acquirer = AudioAcquirer(
+        db,
+        [ReportedProvider(candidate)],
+        tmp_path,
+        ytdlp_duration_tolerance_s=5.0,
+    )
+
+    assert await acquirer.acquire(track) is None
+    assert not candidate.exists()
+    report = await db.get_match_report(track.spotify_id)
+    assert report is not None
+    assert report.status == "missing"
+    assert report.reason_code is MatchReason.DURATION_MISMATCH
+    assert report.duration_diff_s is None
+
+
+def _probe() -> AudioProbe:
+    return AudioProbe(
+        codec="opus",
+        bitrate=160_000,
+        duration_s=216.0,
+        sample_rate=48_000,
+        size=2048,
+    )

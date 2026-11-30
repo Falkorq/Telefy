@@ -167,6 +167,30 @@ def test_extract_spotify_track_id_from_text_and_locale_path() -> None:
 
 
 @pytest.mark.asyncio
+async def test_link_uses_cached_track_when_spotify_is_unavailable(
+    db: Database, manual: ManualIngest, fake_spotify: FakeSpotify, track: Track
+) -> None:
+    await db.upsert_track(track)
+    fake_spotify.get_error = RuntimeError("spotify offline")
+
+    outcome = await manual.handle(link_request())
+
+    assert outcome.status == "queued"
+    assert outcome.spotify_id == TRACK_ID
+    assert await db.get_track(TRACK_ID) is not None
+
+
+async def test_link_without_cached_track_still_fails_when_spotify_is_down(
+    db: Database, manual: ManualIngest, fake_spotify: FakeSpotify
+) -> None:
+    fake_spotify.get_error = RuntimeError("spotify offline")
+
+    outcome = await manual.handle(link_request())
+
+    assert outcome.status == "failed"
+    assert "spotify offline" in (outcome.message or "")
+
+
 async def test_link_queues_manual_job(
     db: Database,
     manual: ManualIngest,

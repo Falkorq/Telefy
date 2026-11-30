@@ -30,6 +30,7 @@ def analyze_file(path: Path, source: str = "local") -> AudioFile:
     info = audio.info
     duration = getattr(info, "length", None)
     bitrate = getattr(info, "bitrate", None)
+    sample_rate = getattr(info, "sample_rate", None)
 
     return AudioFile(
         path=path,
@@ -39,6 +40,7 @@ def analyze_file(path: Path, source: str = "local") -> AudioFile:
         duration_s=float(duration) if duration is not None else None,
         codec=type(audio).__name__,
         bitrate=int(bitrate) if bitrate is not None else None,
+        sample_rate=int(sample_rate) if sample_rate is not None else None,
         size=path.stat().st_size,
         source=source,
     )

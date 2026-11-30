@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 import csv
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .db import Database
-from .models import AudioFile, Track, utcnow_iso
+from .models import (
+    AudioFile,
+    CandidateReport,
+    MatchReason,
+    MatchReport,
+    Track,
+    utcnow_iso,
+)
 from .spotify.matcher import (
     FUZZY_THRESHOLD,
     MAX_DURATION_DIFF_S,
@@ -31,7 +39,45 @@ MISSING_CSV_FIELDS: tuple[str, ...] = (
     "top_candidate_score",
     "duration_diff_s",
     "updated_at",
+    "reason_code",
+    "query",
+    "attempted_sources",
+    "top_candidates",
+    "source",
+    "actual_codec",
+    "actual_bitrate",
+    "actual_duration_s",
+    "actual_sample_rate",
 )
+
+
+@dataclass(frozen=True)
+class MatchMetrics:
+    """Aggregates over persisted acquisition reports."""
+
+    attempted: int = 0
+    matched: int = 0
+    missing: int = 0
+    reason_counts: dict[str, int] = field(default_factory=dict)
+    http_403: int = 0
+    http_429: int = 0
+    p50_search_ms: float | None = None
+    p95_search_ms: float | None = None
+    p50_download_ms: float | None = None
+    p95_download_ms: float | None = None
+    wrong_match_rate: float | None = None
+
+    @property
+    def match_rate(self) -> float:
+        if self.attempted <= 0:
+            return 0.0
+        return self.matched / self.attempted * 100.0
+
+    @property
+    def missing_rate(self) -> float:
+        if self.attempted <= 0:
+            return 0.0
+        return self.missing / self.attempted * 100.0
 
 
 @dataclass(frozen=True)
@@ -50,6 +96,15 @@ class MissingTrack:
     top_candidate_path: str | None = None
     top_candidate_score: float | None = None
     duration_diff_s: float | None = None
+    reason_code: str = "no_candidates"
+    query: str | None = None
+    attempted_sources: tuple[str, ...] = ()
+    candidates: tuple[CandidateReport, ...] = ()
+    source: str | None = None
+    actual_codec: str | None = None
+    actual_bitrate: int | None = None
+    actual_duration_s: float | None = None
+    actual_sample_rate: int | None = None
 
 
 @dataclass(frozen=True)
@@ -62,6 +117,7 @@ class CoverageReport:
     posted: int = 0
     missing: list[MissingTrack] = field(default_factory=list)
     target: int = 85
+    metrics: MatchMetrics | None = None
 
     @property
     def percent(self) -> float:
@@ -89,6 +145,7 @@ async def compute_coverage(
     files = await db.get_files()
     if on_disk:
         files = [file for file in files if file.deleted_at is None]
+    reports = {report.spotify_id: report for report in await db.list_match_reports()}
 
     by_step: dict[MatchStep, int] = {step: 0 for step in MatchStep}
     missing: list[MissingTrack] = []
@@ -99,7 +156,7 @@ async def compute_coverage(
             covered += 1
             by_step[result.step] += 1
             continue
-        missing.append(_missing_track(track, files))
+        missing.append(_missing_track(track, files, reports.get(track.spotify_id)))
 
     posted = int(
         await db.scalar(
@@ -121,6 +178,7 @@ async def compute_coverage(
         posted=posted,
         missing=missing,
         target=target,
+        metrics=_build_metrics(list(reports.values())),
     )
 
 
@@ -139,6 +197,18 @@ def format_coverage(report: CoverageReport) -> str:
         f"Posted: {report.posted}",
         f"Missing: {len(report.missing)}",
     ]
+    if report.metrics is not None and report.metrics.attempted:
+        reasons = ", ".join(
+            f"{name}: {count}"
+            for name, count in sorted(report.metrics.reason_counts.items())
+        )
+        lines.append(
+            "Match attempts: "
+            f"{report.metrics.attempted} (matched {report.metrics.matched}, "
+            f"missing {report.metrics.missing})"
+        )
+        if reasons:
+            lines.append(f"Reasons: {reasons}")
     if report.missing:
         lines.append("Top missing:")
         for index, item in enumerate(report.missing[:20], start=1):
@@ -173,12 +243,34 @@ def write_missing_csv(report: CoverageReport, path: Path) -> Path:
                     "top_candidate_score": _format_score(item.top_candidate_score),
                     "duration_diff_s": _format_diff(item.duration_diff_s),
                     "updated_at": updated_at,
+                    "reason_code": item.reason_code,
+                    "query": item.query or "",
+                    "attempted_sources": ",".join(item.attempted_sources),
+                    "top_candidates": json.dumps(
+                        [candidate.to_dict() for candidate in item.candidates[:3]],
+                        ensure_ascii=False,
+                    ),
+                    "source": item.source or "",
+                    "actual_codec": item.actual_codec or "",
+                    "actual_bitrate": (
+                        item.actual_bitrate if item.actual_bitrate is not None else ""
+                    ),
+                    "actual_duration_s": _format_diff(item.actual_duration_s),
+                    "actual_sample_rate": (
+                        item.actual_sample_rate
+                        if item.actual_sample_rate is not None
+                        else ""
+                    ),
                 }
             )
     return path
 
 
-def _missing_track(track: Track, files: list[AudioFile]) -> MissingTrack:
+def _missing_track(
+    track: Track,
+    files: list[AudioFile],
+    report: MatchReport | None = None,
+) -> MissingTrack:
     reason = "no files"
     top_path: str | None = None
     top_score: float | None = None
@@ -204,6 +296,33 @@ def _missing_track(track: Track, files: list[AudioFile]) -> MissingTrack:
         else:
             reason = "no match"
 
+    reason_code = _legacy_reason_code(reason)
+    if report is not None and report.status == "missing":
+        reason_code = report.reason_code.value
+        return MissingTrack(
+            spotify_id=track.spotify_id,
+            title=track.title,
+            artist=track.artist,
+            album=track.album,
+            reason=report.reason_code.value,
+            isrc=track.isrc,
+            year=track.year,
+            duration_ms=track.duration_ms,
+            spotify_url=track.spotify_url,
+            top_candidate_path=None,
+            top_candidate_score=None,
+            duration_diff_s=report.duration_diff_s,
+            reason_code=reason_code,
+            query=report.query,
+            attempted_sources=report.attempted_sources,
+            candidates=report.candidates[:3],
+            source=report.source,
+            actual_codec=report.actual_codec,
+            actual_bitrate=report.actual_bitrate,
+            actual_duration_s=report.actual_duration_s,
+            actual_sample_rate=report.actual_sample_rate,
+        )
+
     return MissingTrack(
         spotify_id=track.spotify_id,
         title=track.title,
@@ -217,7 +336,56 @@ def _missing_track(track: Track, files: list[AudioFile]) -> MissingTrack:
         top_candidate_path=top_path,
         top_candidate_score=top_score,
         duration_diff_s=top_diff,
+        reason_code=reason_code,
     )
+
+
+def _legacy_reason_code(reason: str) -> str:
+    if reason == "duration mismatch":
+        return MatchReason.DURATION_MISMATCH.value
+    if reason in {"no files", "missing tags"}:
+        return MatchReason.NO_CANDIDATES.value
+    return MatchReason.BELOW_THRESHOLD.value
+
+
+def _build_metrics(reports: list[MatchReport]) -> MatchMetrics:
+    counts: dict[str, int] = {}
+    for report in reports:
+        if report.status != "missing":
+            continue
+        counts[report.reason_code.value] = counts.get(report.reason_code.value, 0) + 1
+    search_values = [
+        float(report.search_ms) for report in reports if report.search_ms is not None
+    ]
+    download_values = [
+        float(report.download_ms) for report in reports if report.download_ms is not None
+    ]
+    matched = sum(1 for report in reports if report.status == "matched")
+    return MatchMetrics(
+        attempted=len(reports),
+        matched=matched,
+        missing=len(reports) - matched,
+        reason_counts=dict(sorted(counts.items())),
+        http_403=sum(1 for report in reports if report.http_status == 403),
+        http_429=sum(1 for report in reports if report.http_status == 429),
+        p50_search_ms=_percentile(search_values, 50),
+        p95_search_ms=_percentile(search_values, 95),
+        p50_download_ms=_percentile(download_values, 50),
+        p95_download_ms=_percentile(download_values, 95),
+    )
+
+
+def _percentile(values: list[float], percentile: int) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    if len(ordered) == 1:
+        return ordered[0]
+    rank = (percentile / 100.0) * (len(ordered) - 1)
+    lower = int(rank)
+    upper = min(len(ordered) - 1, lower + 1)
+    fraction = rank - lower
+    return ordered[lower] + (ordered[upper] - ordered[lower]) * fraction
 
 
 def _format_score(value: float | None) -> str:

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from collections.abc import Collection as AbcCollection
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -15,11 +17,14 @@ import aiosqlite
 
 from .models import (
     AudioFile,
+    CandidateReport,
     CollectionType,
     Job,
     JobKind,
     JobStatus,
     ManualIngest,
+    MatchReason,
+    MatchReport,
     Post,
     Track,
     TrackSource,
@@ -176,7 +181,56 @@ MIGRATION_3 = """
 ALTER TABLE collections ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
 """
 
-MIGRATIONS: tuple[str, ...] = (MIGRATION_1, MIGRATION_2, MIGRATION_3)
+MATCH_STORAGE_SQL = """
+CREATE TABLE IF NOT EXISTS match_reports (
+  spotify_id TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  reason_code TEXT NOT NULL,
+  query TEXT,
+  attempted_sources TEXT NOT NULL DEFAULT '[]',
+  candidates TEXT NOT NULL DEFAULT '[]',
+  source TEXT,
+  duration_diff_s REAL,
+  actual_codec TEXT,
+  actual_bitrate INTEGER,
+  actual_duration_s REAL,
+  actual_sample_rate INTEGER,
+  search_ms INTEGER,
+  download_ms INTEGER,
+  probe_ms INTEGER,
+  http_status INTEGER,
+  fingerprint TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_match_reports_status
+  ON match_reports(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS search_cache (
+  cache_key TEXT PRIMARY KEY,
+  payload TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_cache_expiry ON search_cache(expires_at);
+"""
+
+MIGRATION_4 = "ALTER TABLE files ADD COLUMN sample_rate INTEGER;\n" + MATCH_STORAGE_SQL
+
+# Repair migration for databases that recorded version 4 before the storage
+# statements were present (observed on a live deployment). It is idempotent:
+# CREATE ... IF NOT EXISTS never touches existing rows.
+MIGRATION_5 = MATCH_STORAGE_SQL
+
+MIGRATIONS: tuple[str, ...] = (
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+)
 
 COLLECTIONS_BOOTSTRAP_KEY = "collections_bootstrapped"
 LIKED_COLLECTION_ID = "liked"
@@ -387,9 +441,31 @@ class Database:
             except Exception:
                 await conn.rollback()
                 raise
+        await self._ensure_file_columns(conn)
+        await self._ensure_match_storage(conn)
         # WAL/SHM are created lazily by the first write (usually this
         # migration), so re-apply the owner-only modes after committing.
         self.restrict_permissions()
+
+    async def _ensure_match_storage(self, conn: aiosqlite.Connection) -> None:
+        """Recreate idempotent report/cache tables on a version-skewed DB."""
+        for statement in MATCH_STORAGE_SQL.split(";"):
+            if statement.strip():
+                await conn.execute(statement)
+        await conn.commit()
+
+    async def _ensure_file_columns(self, conn: aiosqlite.Connection) -> None:
+        """Repair additive columns on databases whose version row got ahead.
+
+        SQLite has no ``ADD COLUMN IF NOT EXISTS``; checking ``pragma
+        table_info`` is the only portable idempotent form.
+        """
+        async with conn.execute("PRAGMA table_info(files)") as cursor:
+            rows = await cursor.fetchall()
+        names = {str(row[1]) for row in rows}
+        if "sample_rate" not in names:
+            await conn.execute("ALTER TABLE files ADD COLUMN sample_rate INTEGER")
+            await conn.commit()
 
     async def set_state(self, key: str, value: Any) -> None:
         await self.execute(
@@ -691,6 +767,13 @@ class Database:
                 track.primary_source_id,
             ),
         )
+
+    async def get_track(self, spotify_id: str) -> Track | None:
+        """Return a persisted track without calling the Spotify API."""
+        row = await self.fetch_one(
+            "SELECT * FROM tracks WHERE spotify_id=?", (spotify_id,)
+        )
+        return self._track_from_row(row) if row is not None else None
 
     async def upsert_source(self, source: TrackSource) -> None:
         await self.execute(
@@ -1121,8 +1204,8 @@ class Database:
             """
             INSERT INTO files (
               path, matched_spotify_id, isrc, title, artist, duration_s, codec,
-              bitrate, size, source, created_at, deleted_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              bitrate, sample_rate, size, source, created_at, deleted_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
               matched_spotify_id=excluded.matched_spotify_id,
               isrc=excluded.isrc,
@@ -1131,6 +1214,7 @@ class Database:
               duration_s=excluded.duration_s,
               codec=excluded.codec,
               bitrate=excluded.bitrate,
+              sample_rate=excluded.sample_rate,
               size=excluded.size,
               source=excluded.source,
               created_at=excluded.created_at,
@@ -1145,12 +1229,125 @@ class Database:
                 file.duration_s,
                 file.codec,
                 file.bitrate,
+                file.sample_rate,
                 file.size,
                 file.source,
                 file.created_at,
                 file.deleted_at,
             ),
         )
+
+    async def upsert_match_report(self, report: MatchReport) -> None:
+        """Persist the latest acquisition outcome for one Spotify track."""
+        await self.execute(
+            """
+            INSERT INTO match_reports (
+              spotify_id, status, reason_code, query, attempted_sources,
+              candidates, source, duration_diff_s, actual_codec, actual_bitrate,
+              actual_duration_s, actual_sample_rate, search_ms, download_ms,
+              probe_ms, http_status, fingerprint, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(spotify_id) DO UPDATE SET
+              status=excluded.status,
+              reason_code=excluded.reason_code,
+              query=excluded.query,
+              attempted_sources=excluded.attempted_sources,
+              candidates=excluded.candidates,
+              source=excluded.source,
+              duration_diff_s=excluded.duration_diff_s,
+              actual_codec=excluded.actual_codec,
+              actual_bitrate=excluded.actual_bitrate,
+              actual_duration_s=excluded.actual_duration_s,
+              actual_sample_rate=excluded.actual_sample_rate,
+              search_ms=excluded.search_ms,
+              download_ms=excluded.download_ms,
+              probe_ms=excluded.probe_ms,
+              http_status=excluded.http_status,
+              fingerprint=excluded.fingerprint,
+              updated_at=excluded.updated_at
+            """,
+            (
+                report.spotify_id,
+                report.status,
+                report.reason_code.value,
+                report.query,
+                json.dumps(list(report.attempted_sources), ensure_ascii=False),
+                json.dumps(
+                    [item.to_dict() for item in report.candidates[:3]],
+                    ensure_ascii=False,
+                ),
+                report.source,
+                report.duration_diff_s,
+                report.actual_codec,
+                report.actual_bitrate,
+                report.actual_duration_s,
+                report.actual_sample_rate,
+                report.search_ms,
+                report.download_ms,
+                report.probe_ms,
+                report.http_status,
+                report.fingerprint,
+                report.created_at,
+                report.updated_at,
+            ),
+        )
+
+    async def get_match_report(self, spotify_id: str) -> MatchReport | None:
+        row = await self.fetch_one(
+            "SELECT * FROM match_reports WHERE spotify_id=?", (spotify_id,)
+        )
+        return self._match_report_from_row(row) if row is not None else None
+
+    async def list_match_reports(self, status: str | None = None) -> list[MatchReport]:
+        sql = "SELECT * FROM match_reports"
+        params: tuple[Any, ...] = ()
+        if status is not None:
+            sql += " WHERE status=?"
+            params = (status,)
+        sql += " ORDER BY updated_at DESC, spotify_id"
+        return [
+            self._match_report_from_row(row)
+            for row in await self.fetch_all(sql, params)
+        ]
+
+    async def delete_match_report(self, spotify_id: str) -> None:
+        await self.execute(
+            "DELETE FROM match_reports WHERE spotify_id=?", (spotify_id,)
+        )
+
+    async def set_search_cache(
+        self, cache_key: str, payload: str, ttl_hours: float
+    ) -> None:
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(hours=max(0.0, ttl_hours))
+        await self.execute(
+            "DELETE FROM search_cache WHERE expires_at <= ?",
+            (now.isoformat(timespec="seconds"),),
+        )
+        await self.execute(
+            """
+            INSERT INTO search_cache (cache_key, payload, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(cache_key) DO UPDATE SET
+              payload=excluded.payload,
+              created_at=excluded.created_at,
+              expires_at=excluded.expires_at
+            """,
+            (
+                cache_key,
+                payload,
+                now.isoformat(timespec="seconds"),
+                expires_at.isoformat(timespec="seconds"),
+            ),
+        )
+
+    async def get_search_cache(self, cache_key: str) -> str | None:
+        row = await self.fetch_one(
+            "SELECT payload FROM search_cache "
+            "WHERE cache_key=? AND expires_at > ?",
+            (cache_key, utcnow_iso()),
+        )
+        return str(row["payload"]) if row is not None else None
 
     async def record_manual_ingest(self, ingest: ManualIngest) -> bool:
         try:
@@ -1314,10 +1511,52 @@ class Database:
             duration_s=row["duration_s"],
             codec=row["codec"],
             bitrate=row["bitrate"],
+            sample_rate=row.get("sample_rate"),
             size=row["size"],
             source=row["source"],
             created_at=row["created_at"],
             deleted_at=row["deleted_at"],
+        )
+
+    @staticmethod
+    def _match_report_from_row(row: dict[str, Any]) -> MatchReport:
+        try:
+            reason = MatchReason(str(row["reason_code"]))
+        except ValueError:
+            reason = MatchReason.BELOW_THRESHOLD
+        try:
+            sources = tuple(json.loads(row["attempted_sources"] or "[]"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            sources = ()
+        try:
+            raw_candidates = json.loads(row["candidates"] or "[]")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            raw_candidates = []
+        candidates = tuple(
+            CandidateReport.from_dict(item)
+            for item in raw_candidates
+            if isinstance(item, dict)
+        )
+        return MatchReport(
+            spotify_id=str(row["spotify_id"]),
+            status="matched" if row["status"] == "matched" else "missing",
+            reason_code=reason,
+            query=row["query"],
+            attempted_sources=tuple(str(item) for item in sources),
+            candidates=candidates,
+            source=row["source"],
+            duration_diff_s=row["duration_diff_s"],
+            actual_codec=row["actual_codec"],
+            actual_bitrate=row["actual_bitrate"],
+            actual_duration_s=row["actual_duration_s"],
+            actual_sample_rate=row["actual_sample_rate"],
+            search_ms=row["search_ms"],
+            download_ms=row["download_ms"],
+            probe_ms=row["probe_ms"],
+            http_status=row["http_status"],
+            fingerprint=row["fingerprint"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
         )
 
     @staticmethod

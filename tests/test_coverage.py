@@ -7,13 +7,23 @@ from dataclasses import replace
 import pytest
 
 from spotify_bot.coverage import (
+    MISSING_CSV_FIELDS,
     CoverageReport,
     MissingTrack,
     compute_coverage,
     format_coverage,
     write_missing_csv,
 )
-from spotify_bot.models import AudioFile, Post, Track, TrackSource
+from spotify_bot.models import (
+    AudioFile,
+    CandidateReport,
+    MatchReason,
+    MatchReport,
+    Post,
+    Track,
+    TrackSource,
+    utcnow_iso,
+)
 from spotify_bot.spotify.matcher import MatchStep
 
 CHANNEL = 200
@@ -247,24 +257,11 @@ def test_write_missing_csv(tmp_path):
     with path.open(encoding="utf-8-sig", newline="") as handle:
         rows = list(csv.DictReader(handle))
     assert len(rows) == 1
-    assert list(rows[0]) == [
-        "spotify_id",
-        "isrc",
-        "title",
-        "artist",
-        "album",
-        "year",
-        "duration_ms",
-        "spotify_url",
-        "reason",
-        "top_candidate_path",
-        "top_candidate_score",
-        "duration_diff_s",
-        "updated_at",
-    ]
+    assert list(rows[0]) == list(MISSING_CSV_FIELDS)
     assert rows[0]["spotify_id"] == "sp-1"
     assert rows[0]["top_candidate_path"] == "/inbox/candidate.mp3"
     assert rows[0]["top_candidate_score"] == "88.5"
+    assert rows[0]["reason_code"] == "no_candidates"
     assert rows[0]["updated_at"]
 
 
@@ -283,3 +280,105 @@ def test_write_missing_csv_empty_report_writes_header_only(tmp_path):
 
     assert len(lines) == 1
     assert lines[0].startswith("spotify_id,isrc,title")
+
+
+@pytest.mark.asyncio
+async def test_missing_report_exposes_reason_and_top_candidates(db, track):
+    await _add_track(db, track)
+    now = utcnow_iso()
+    await db.upsert_match_report(
+        MatchReport(
+            spotify_id=track.spotify_id,
+            status="missing",
+            reason_code=MatchReason.BELOW_THRESHOLD,
+            query="Tame Impala - The Less I Know the Better",
+            attempted_sources=("local", "streamrip", "ytdlp"),
+            candidates=(
+                CandidateReport(
+                    video_id="abc123def45",
+                    title=track.title,
+                    channel=track.artist,
+                    duration_s=216.0,
+                    score=74.2,
+                    rejected="below_threshold",
+                ),
+            ),
+            search_ms=812,
+            download_ms=None,
+            fingerprint="ytmatch-v1|test",
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    report = await compute_coverage(db, CHANNEL)
+    missing = report.missing[0]
+
+    assert missing.reason_code == "below_threshold"
+    assert missing.query == "Tame Impala - The Less I Know the Better"
+    assert missing.attempted_sources == ("local", "streamrip", "ytdlp")
+    assert missing.candidates[0].score == 74.2
+    assert report.metrics is not None
+    assert report.metrics.attempted == 1
+    assert report.metrics.missing == 1
+    assert report.metrics.reason_counts == {"below_threshold": 1}
+    assert "Match attempts: 1" in format_coverage(report)
+
+
+@pytest.mark.asyncio
+async def test_metrics_keep_reason_counts_for_missing_only(db, track):
+    now = utcnow_iso()
+    await db.upsert_match_report(
+        MatchReport(
+            spotify_id="sp-matched",
+            status="matched",
+            reason_code=MatchReason.MATCHED,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+    await db.upsert_match_report(
+        MatchReport(
+            spotify_id="sp-missing",
+            status="missing",
+            reason_code=MatchReason.BOT_CHECK,
+            created_at=now,
+            updated_at=now,
+        )
+    )
+
+    report = await compute_coverage(db, CHANNEL)
+
+    assert report.metrics is not None
+    assert report.metrics.matched == 1
+    assert report.metrics.missing == 1
+    assert report.metrics.reason_counts == {"bot_check": 1}
+
+
+@pytest.mark.asyncio
+async def test_coverage_metrics_count_http_and_latency(db, track):
+    now = utcnow_iso()
+    for index, status in enumerate((403, 429)):
+        await db.upsert_match_report(
+            MatchReport(
+                spotify_id=f"sp-{index}",
+                status="missing",
+                reason_code=MatchReason.DOWNLOAD_FAILED,
+                search_ms=100 + index * 100,
+                download_ms=500 + index * 500,
+                http_status=status,
+                created_at=now,
+                updated_at=now,
+            )
+        )
+
+    report = await compute_coverage(db, CHANNEL)
+    metrics = report.metrics
+
+    assert metrics is not None
+    assert metrics.attempted == 2
+    assert metrics.http_403 == 1
+    assert metrics.http_429 == 1
+    assert metrics.p50_search_ms == 150
+    assert metrics.p95_search_ms == 195
+    assert metrics.p50_download_ms == 750

@@ -24,7 +24,7 @@ dependencies = [
 
 [project.optional-dependencies]
 audio = [
-    "yt-dlp",
+    "yt-dlp[default]",
 ]
 # streamrip is deliberately not in this extra: streamrip 2.x pins Pillow<11,
 # while the card renderer needs Pillow>=11. Docker installs it in its own venv;

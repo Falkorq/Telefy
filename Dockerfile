@@ -42,7 +42,9 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir . "yt-dlp==${YTDLP_VERSION}"
+# yt-dlp[default] ships the EJS challenge solver scripts; Deno (installed
+# above) executes them. Without EJS some YouTube formats fail with a bot check.
+RUN pip install --no-cache-dir . "yt-dlp[default]==${YTDLP_VERSION}"
 
 # streamrip pins Pillow<11, which conflicts with the card renderer's
 # Pillow>=11. Keep the optional provider in its own venv; the bot calls the

@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,6 +53,13 @@ class Settings(BaseSettings):
     qobuz_password: SecretStr | None = None
     deezer_arl: SecretStr | None = None
     ytdlp_cookies_file: Path | None = None
+    ytdlp_search_results: int = Field(default=5, ge=1, le=20)
+    ytdlp_full_info_top_n: int = Field(default=3, ge=0, le=5)
+    ytdlp_min_score: float = Field(default=80.0, ge=0, le=100)
+    ytdlp_search_cache_ttl_h: float = Field(default=24.0, ge=0)
+    ytdlp_negative_cache_ttl_h: float = Field(default=6.0, ge=0)
+    # Opt-in only for yt-dlp. Local/streamrip/index stay at 3 s.
+    ytdlp_duration_tolerance_s: float = Field(default=5.0, ge=3, le=8)
     streamrip_config: Path | None = None
     odesli_enabled: bool = True
 

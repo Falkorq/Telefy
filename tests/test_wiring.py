@@ -684,7 +684,7 @@ def test_dockerfile_is_non_root_and_has_audio_tools() -> None:
     assert "USER app" in text
     assert "FONTS" in text
     assert 'CMD ["run"]' in text
-    assert "yt-dlp==" in text
+    assert "yt-dlp[default]==" in text
     assert "ARG TARGETARCH=amd64" not in text
 
 
@@ -693,7 +693,7 @@ def test_audio_extra_excludes_streamrip() -> None:
         data = tomllib.load(handle)
 
     audio = data["project"]["optional-dependencies"]["audio"]
-    assert audio == ["yt-dlp"]
+    assert audio == ["yt-dlp[default]"]
 
 
 def test_env_example_uses_streamrip_config_not_credentials() -> None:

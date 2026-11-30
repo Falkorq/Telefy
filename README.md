@@ -115,8 +115,10 @@ docker compose run --rm bot coverage --fetch
 docker compose run --rm bot backfill --dry-run --limit 3
 ```
 
-`coverage` prints the percentage, match-step breakdown, and top missing
-tracks; `--csv` writes `STATE/reports/missing.csv`.
+`coverage` prints the percentage, match-step breakdown, top missing tracks and
+match-report metrics (reason counts, 403/429, search/download latency); `--csv`
+writes `STATE/reports/missing.csv`. The structured `match_reports` table keeps
+the query, attempted sources and top-3 candidates for every attempt.
 
 ### 5. Run
 
@@ -157,14 +159,34 @@ scripts\gates.ps1
 
 ```text
 local INBOX → streamrip (Tidal/Qobuz via STREAMRIP_CONFIG)
-            → yt-dlp / YouTube → missing.csv
+            → yt-dlp / YouTube (ytsearch5 + score) → match_reports → missing.csv
 ```
 
-Candidates are verified by ISRC, normalized tags, fuzzy title/artist, and
-duration. Version tokens (`live`, `acoustic`, `extended`, `remix`,
-`instrumental`) must match. Output is MP3/M4A AAC 320; everything else is
-transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
-320×320 thumbnail.
+Local/indexed and streamrip candidates keep the strict ISRC → normalized tags →
+RapidFuzz + 3 s duration cascade. YouTube is different: Telefy reads the top
+`YTDLP_SEARCH_RESULTS` flat results, asks for full info only for the top
+`YTDLP_FULL_INFO_TOP_N` candidates with an unknown duration, and scores title,
+artist/channel, duration band, official signals (`Topic`, VEVO, artist channel,
+`Provided to YouTube by`) and version penalties (`cover`, `live`, `remix`,
+karaoke, sped up, nightcore, 8D, reaction). The best candidate above the gate
+is downloaded with native `bestaudio`; tags are not required for acceptance.
+ffprobe records the actual codec, bitrate, duration and sample rate.
+
+The opt-in `YTDLP_DURATION_TOLERANCE_S` (default 5, max 8) applies only to
+yt-dlp. It is a maximum, not a replacement for the title/artist gate.
+Local/streamrip/index remain at 3 s. The image installs `yt-dlp[default]`
+(EJS challenge scripts) alongside Deno; without it some YouTube formats fail
+with a bot check even when cookies are present.
+
+Every attempt is stored in the `match_reports` table and surfaced by
+`bot coverage` / `--json` / `--csv` with reason codes (`no_candidates`,
+`below_threshold`, `duration_mismatch`, `download_failed`, `bot_check`,
+`geo_blocked`, `age_restricted`), query, attempted sources and top-3 candidates.
+Search results and fresh negative outcomes are cached (`search_cache` and
+`match_reports`) so daily retries do not hammer YouTube.
+
+Output is MP3/M4A AAC 320; everything else is transcoded. `sendAudio` receives
+Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 
 ## Card
 
@@ -192,8 +214,8 @@ transcoded. `sendAudio` receives Spotify `performer`/`title`/`duration` and a
 
 ```text
 ruff check .        clean
-mypy .              clean (51 source files)
-pytest -q           538 passed, 4 skipped
+mypy .              clean (54 source files)
+pytest -q           580 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

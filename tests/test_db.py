@@ -7,7 +7,15 @@ from pathlib import Path
 import pytest
 
 from spotify_bot.db import MIGRATIONS, Database
-from spotify_bot.models import ManualIngest, Post, TrackSource
+from spotify_bot.models import (
+    CandidateReport,
+    ManualIngest,
+    MatchReason,
+    MatchReport,
+    Post,
+    TrackSource,
+    utcnow_iso,
+)
 
 
 @pytest.mark.asyncio
@@ -28,6 +36,8 @@ async def test_migrate_creates_tables(tmp_path):
         "runtime_state",
         "schema_version",
         "collections",
+        "match_reports",
+        "search_cache",
     } <= names
     assert await db.get_state("missing", "fallback") == "fallback"
     await db.close()
@@ -39,7 +49,7 @@ async def test_schema_has_required_columns(db):
     assert {"album_type", "total_tracks", "primary_source_id"} <= tracks
 
     files = {row["name"] for row in await db.fetch_all("pragma table_info(files)")}
-    assert {"deleted_at", "matched_spotify_id", "created_at"} <= files
+    assert {"deleted_at", "matched_spotify_id", "created_at", "sample_rate"} <= files
 
     jobs = {row["name"] for row in await db.fetch_all("pragma table_info(jobs)")}
     assert {
@@ -86,6 +96,46 @@ async def test_migrate_is_idempotent(db):
     await db.migrate()
     await db.migrate()
     assert await db.scalar("select count(*) from schema_version") == len(MIGRATIONS)
+
+
+@pytest.mark.asyncio
+async def test_match_report_roundtrip(db):
+    now = utcnow_iso()
+    report = MatchReport(
+        spotify_id="sp-report",
+        status="missing",
+        reason_code=MatchReason.DURATION_MISMATCH,
+        query="Artist - Song",
+        attempted_sources=("local", "ytdlp"),
+        candidates=(
+            CandidateReport(
+                video_id="abc123def45",
+                title="Song",
+                channel="Artist - Topic",
+                duration_s=221.0,
+                score=88.5,
+                rejected="duration_mismatch",
+                signals=("topic",),
+            ),
+        ),
+        search_ms=120,
+        download_ms=500,
+        http_status=429,
+        fingerprint="ytmatch-v1|test",
+        created_at=now,
+        updated_at=now,
+    )
+
+    await db.upsert_match_report(report)
+    stored = await db.get_match_report("sp-report")
+
+    assert stored is not None
+    assert stored.reason_code is MatchReason.DURATION_MISMATCH
+    assert stored.attempted_sources == ("local", "ytdlp")
+    assert stored.candidates[0].signals == ("topic",)
+    assert stored.http_status == 429
+    listed = await db.list_match_reports(status="missing")
+    assert [item.spotify_id for item in listed] == ["sp-report"]
 
 
 @pytest.mark.asyncio
