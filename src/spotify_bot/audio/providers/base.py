@@ -24,6 +24,8 @@ class ProviderResult:
     candidates: tuple[CandidateReport, ...] = ()
     selected: CandidateReport | None = None
     review: CandidateReport | None = None
+    review_id: int | None = None
+    skip_duration_check: bool = False
     duration_diff_s: float | None = None
     actual_codec: str | None = None
     actual_bitrate: int | None = None

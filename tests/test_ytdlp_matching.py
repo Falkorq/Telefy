@@ -318,7 +318,9 @@ async def test_approved_review_forces_candidate_download(
     assert result.path is not None
     assert result.selected is not None
     assert result.selected.video_id == "approved001"
-    assert await db.get_approved_review(track.spotify_id) is None
+    # The provider only downloads; AudioAcquirer consumes the review after
+    # the file passes its (relaxed) verification.
+    assert await db.get_approved_review(track.spotify_id) is not None
 
 
 async def test_bot_check_cooldown_stops_network_storm(db, track, tmp_path, monkeypatch):

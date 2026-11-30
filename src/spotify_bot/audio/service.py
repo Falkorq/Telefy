@@ -109,6 +109,15 @@ class AudioAcquirer:
                         track, provider.name, result
                     )
                     if audio is not None:
+                        if result.review_id is not None:
+                            try:
+                                await self.db.mark_review_used(result.review_id)
+                            except Exception:
+                                logger.warning(
+                                    "could not mark review %s used",
+                                    result.review_id,
+                                    exc_info=True,
+                                )
                         return AcquisitionOutcome(
                             audio=audio,
                             report=_report_from_result(
@@ -240,7 +249,11 @@ class AudioAcquirer:
             if track.duration_ms
             else None
         )
-        if diff is not None and diff > self.ytdlp_duration_tolerance_s:
+        if (
+            not result.skip_duration_check
+            and diff is not None
+            and diff > self.ytdlp_duration_tolerance_s
+        ):
             logger.warning(
                 "rejecting yt-dlp candidate %s from %s: duration is %.1fs off",
                 path,

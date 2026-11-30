@@ -589,7 +589,6 @@ class YtDlpProvider:
                 fingerprint=self.fingerprint,
                 download_ms=outcome.elapsed_ms,
             )
-        await self.db.mark_review_used(review.id)
         probe = outcome.probe
         return ProviderResult(
             source=self.name,
@@ -598,6 +597,8 @@ class YtDlpProvider:
             query=f"review:{review.id}",
             candidates=(report,),
             selected=report,
+            review_id=review.id,
+            skip_duration_check=True,
             duration_diff_s=_duration_diff(
                 track, probe.duration_s if probe is not None else None
             ),

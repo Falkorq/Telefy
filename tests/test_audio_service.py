@@ -7,7 +7,7 @@ from pathlib import Path
 from spotify_bot.audio.probe import AudioProbe
 from spotify_bot.audio.providers.base import ProviderResult
 from spotify_bot.audio.service import AcquiredAudio, AudioAcquirer
-from spotify_bot.models import AudioFile, CandidateReport, MatchReason
+from spotify_bot.models import AudioFile, CandidateReport, MatchReason, MatchReview
 
 
 class FakeProvider:
@@ -219,10 +219,14 @@ class ReportedProvider:
         *,
         reason: MatchReason = MatchReason.MATCHED,
         review: bool = False,
+        review_id: int | None = None,
+        skip_duration_check: bool = False,
     ):
         self.path = path
         self.reason = reason
         self.review = review
+        self.review_id = review_id
+        self.skip_duration_check = skip_duration_check
 
     async def acquire(self, track):
         return self.path if self.reason is MatchReason.MATCHED else None
@@ -244,6 +248,8 @@ class ReportedProvider:
             candidates=(candidate,),
             selected=candidate if self.reason is MatchReason.MATCHED else None,
             review=candidate if self.review else None,
+            review_id=self.review_id,
+            skip_duration_check=self.skip_duration_check,
             duration_diff_s=0.0,
             actual_codec="opus" if self.reason is MatchReason.MATCHED else None,
             actual_bitrate=160_000 if self.reason is MatchReason.MATCHED else None,
@@ -351,6 +357,93 @@ async def test_acquirer_rejects_reported_candidate_outside_ytdlp_tolerance(
     assert report.status == "missing"
     assert report.reason_code is MatchReason.DURATION_MISMATCH
     assert report.duration_diff_s is None
+
+
+async def test_acquirer_accepts_approved_review_outside_tolerance(
+    db, track, tmp_path, monkeypatch
+):
+    await db.upsert_track(track)
+    candidate = tmp_path / "approved.webm"
+    candidate.write_bytes(b"audio")
+    review = await db.upsert_match_review(
+        MatchReview(
+            spotify_id=track.spotify_id,
+            video_id="approved001",
+            url="https://www.youtube.com/watch?v=approved001",
+            title=track.title,
+            channel=track.artist,
+            duration_s=230.0,
+            score=66.0,
+            reason_code="below_threshold",
+        )
+    )
+    assert review.id is not None
+    await db.approve_match_review(review.id)
+
+    async def probe(path):
+        return AudioProbe(
+            codec="opus",
+            bitrate=160_000,
+            duration_s=230.0,
+            sample_rate=48_000,
+            size=2048,
+        )
+
+    monkeypatch.setattr("spotify_bot.audio.service.probe_audio", probe)
+    acquirer = AudioAcquirer(
+        db,
+        [
+            ReportedProvider(
+                candidate,
+                review_id=review.id,
+                skip_duration_check=True,
+            )
+        ],
+        tmp_path,
+        ytdlp_duration_tolerance_s=5.0,
+    )
+
+    result = await acquirer.acquire(track)
+
+    assert result is not None
+    assert result.path == candidate
+    assert await db.get_approved_review(track.spotify_id) is None
+
+
+async def test_acquirer_keeps_approved_review_when_candidate_is_missing(
+    db, track, tmp_path
+):
+    await db.upsert_track(track)
+    review = await db.upsert_match_review(
+        MatchReview(
+            spotify_id=track.spotify_id,
+            video_id="missing001",
+            url="https://www.youtube.com/watch?v=missing001",
+            title=track.title,
+            channel=track.artist,
+            duration_s=230.0,
+            score=66.0,
+            reason_code="below_threshold",
+        )
+    )
+    assert review.id is not None
+    await db.approve_match_review(review.id)
+    acquirer = AudioAcquirer(
+        db,
+        [
+            ReportedProvider(
+                tmp_path / "missing.webm",
+                review_id=review.id,
+                skip_duration_check=True,
+            )
+        ],
+        tmp_path,
+        ytdlp_duration_tolerance_s=5.0,
+    )
+
+    assert await acquirer.acquire(track) is None
+
+    assert await db.get_approved_review(track.spotify_id) is not None
 
 
 def _probe() -> AudioProbe:

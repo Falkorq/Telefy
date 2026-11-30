@@ -14,7 +14,7 @@
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.34-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/tests-605_passed-2ea44f?style=flat-square)](#тесты)
+[![Tests](https://img.shields.io/badge/tests-607_passed-2ea44f?style=flat-square)](#тесты)
 [![Quality](https://img.shields.io/badge/quality-clean-2ea44f?style=flat-square)](#тесты)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
@@ -322,7 +322,7 @@ scripts\gates.ps1
 |---|---|
 | `ruff check .` | clean |
 | `mypy .` | clean (54 source files) |
-| `pytest -q` | **605 passed, 4 skipped** |
+| `pytest -q` | **607 passed, 4 skipped** |
 | `bot render --dry-run` | 3 PNG проверены на 1440×1080 |
 
 В наборе есть юнит-тесты, end-to-end пайплайн с моками, реальным SQLite и
