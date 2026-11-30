@@ -74,6 +74,7 @@ class Scheduler:
         self.pause_gate = pause_gate or PauseGate(db)
         self.channel_id = settings.active_channel_id
         self._scheduler: AsyncIOScheduler | None = None
+        self._publish_lock = asyncio.Lock()
 
     async def publish_tick(self) -> None:
         self._touch()
@@ -86,6 +87,20 @@ class Scheduler:
             self._record_error(exc)
         else:
             self.health.last_error = None
+
+    async def publish_manual(self) -> bool:
+        """Publish a freshly queued manual drop without waiting for the tick."""
+        self._touch()
+        if await self.pause_gate.is_paused():
+            return False
+        try:
+            job = await self.queue.claim(self.channel_id, kind="manual")
+            if job is None:
+                return False
+            return await self._publish_one(job)
+        except Exception as exc:  # noqa: BLE001 - manual trigger is best effort
+            self._record_error(exc)
+            return False
 
     async def poll_tick(self) -> None:
         self._touch()
@@ -386,7 +401,6 @@ class Scheduler:
             await self._last_at("last_backfill_at"),
             self.settings.backfill_interval_min * 60,
         ):
-            published = False
             claimed_any = False
             batch = max(1, self.settings.backfill_batch_size)
             for _ in range(batch):
@@ -397,12 +411,13 @@ class Scheduler:
                     break
                 claimed_any = True
                 if not await self._publish_one(job):
-                    # Do not drain the batch through a broken channel.
-                    break
-                published = True
+                    if await self.pause_gate.is_paused():
+                        break
+                    # A missing/broken track must not stop the rest of the
+                    # archive; keep filling the channel.
+                    continue
             if claimed_any:
-                if published:
-                    await self._set_last("last_backfill_at", now)
+                await self._set_last("last_backfill_at", now)
                 return
 
         # The initial archive must drain before steady posts start.
@@ -423,7 +438,8 @@ class Scheduler:
     async def _publish_one(self, job: Job) -> bool:
         """Publish one job; job-level failures are not scheduler failures."""
         try:
-            await self.publish.publish_job(job)
+            async with self._publish_lock:
+                await self.publish.publish_job(job)
         except PublishPaused:
             # The publisher returned the job to ``pending``. Neither a cadence
             # timestamp nor an error is recorded for a user-requested pause.

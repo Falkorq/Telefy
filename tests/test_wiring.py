@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import shutil
 import subprocess
@@ -150,6 +151,28 @@ async def test_audio_post_builds_ingest_request(settings: Settings) -> None:
     assert req.file_unique_id == "audio-unique"
     assert req.mime_type == "audio/mpeg"
     assert req.file_name == "track.mp3"
+
+
+async def test_queued_manual_drop_wakes_publisher(settings: Settings) -> None:
+    manual = RecordingManual()
+    triggered = asyncio.Event()
+
+    async def on_queued() -> None:
+        triggered.set()
+
+    dp = create_dispatcher(settings, manual, on_queued=on_queued)
+    message = make_message(
+        audio=Audio(
+            file_id="audio-file",
+            file_unique_id="audio-unique",
+            duration=180,
+        )
+    )
+
+    await dispatch(dp, message)
+    await asyncio.wait_for(triggered.wait(), timeout=1)
+
+    assert triggered.is_set()
 
 
 async def test_spotify_link_text_post_is_forwarded(settings: Settings) -> None:

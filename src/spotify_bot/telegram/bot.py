@@ -162,7 +162,11 @@ def _build_ingest_request(
     )
 
 
-def create_dispatcher(settings: Settings, manual: ManualIngest) -> Dispatcher:
+def create_dispatcher(
+    settings: Settings,
+    manual: ManualIngest,
+    on_queued: Callable[[], Awaitable[object]] | None = None,
+) -> Dispatcher:
     """Register the ``channel_post`` handler for the active channel."""
     dispatcher = Dispatcher()
     active_channel_id = settings.active_channel_id
@@ -202,6 +206,10 @@ def create_dispatcher(settings: Settings, manual: ManualIngest) -> Dispatcher:
             outcome.status,
             f" ({outcome.message})" if outcome.message else "",
         )
+        if outcome.status == "queued" and on_queued is not None:
+            # Do not make the Telegram update wait for a full download/card;
+            # wake the publisher immediately instead of the next 60s tick.
+            asyncio.ensure_future(on_queued())
 
     return dispatcher
 
@@ -351,7 +359,7 @@ def build_runtime(
     emoji = EmojiResolver(bot)
     sender.emoji = emoji
     renderer = PanelRenderer(emoji, settings)
-    dispatcher = create_dispatcher(settings, manual)
+    dispatcher = create_dispatcher(settings, manual, on_queued=scheduler.publish_manual)
     control_handlers = register_control_handlers(
         dispatcher, control, settings, renderer, emoji
     )

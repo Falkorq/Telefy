@@ -224,6 +224,46 @@ async def test_backfill_respects_ten_minute_cadence(
 
 
 @pytest.mark.asyncio
+async def test_batch_continues_after_job_failure(
+    db: Database,
+    settings: Settings,
+    fake_sender: Any,
+    poller: FakePoller,
+    health: HealthState,
+    clock: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "backfill_batch_size", 2)
+
+    class FailFirst(FakePublish):
+        async def publish_job(self, job: Job) -> Post:
+            if self.calls == 0:
+                self.calls += 1
+                self.kinds.append(job.kind)
+                raise RuntimeError("bad track")
+            return await super().publish_job(job)
+
+    publish = FailFirst(fake_sender)
+    scheduler = Scheduler(
+        db,
+        JobQueue(db),
+        publish,
+        poller,
+        settings,
+        health,
+        clock=clock,
+    )
+    await add_job(db, "backfill", order_key=1)
+    await add_job(db, "backfill", order_key=2)
+
+    await scheduler.publish_tick()
+
+    assert publish.calls == 2
+    assert publish.kinds == ["backfill", "backfill"]
+    assert await db.get_state(f"last_backfill_at:{CHANNEL_ID}") is not None
+
+
+@pytest.mark.asyncio
 async def test_steady_waits_for_backfill_drain(
     db: Database,
     scheduler: Scheduler,
