@@ -82,6 +82,21 @@ class PublishError(RuntimeError):
         self.status = status
 
 
+_REASON_TEXT: dict[str, str] = {
+    "no_candidates": "поиск не дал подходящих кандидатов",
+    "below_threshold": "не нашлось достаточно точного совпадения",
+    "duration_mismatch": "найденные версии не совпали по длительности",
+    "download_failed": "не удалось скачать аудио",
+    "bot_check": "YouTube просит подтвердить, что вы не бот; обновите cookies",
+    "geo_blocked": "видео недоступно в регионе",
+    "age_restricted": "видео с возрастным ограничением",
+}
+
+
+def _reason_text(reason: str) -> str:
+    return _REASON_TEXT.get(reason, "причина не определена")
+
+
 def track_from_file(file: AudioFile) -> Track:
     """Build a manual, non-Spotify track from file tags.
 
@@ -560,7 +575,10 @@ class PublishService:
         if mark_manual_failed:
             await self._set_manual_status(job, "failed")
         try:
-            await self.sender.notify_owner(f"❌ Ошибка публикации: {exc}")
+            detail = str(exc).strip() or exc.__class__.__name__
+            if not detail.startswith(("❌", "⚠️")):
+                detail = f"❌ Ошибка публикации: {detail}"
+            await self.sender.notify_owner(detail)
         except Exception:
             logger.warning("could not notify owner", exc_info=True)
 
@@ -738,8 +756,16 @@ class PublishService:
 
         acquired = await self.acquirer.acquire(track)
         if acquired is None:
+            report = (
+                await self.db.get_match_report(track.spotify_id)
+                if track.spotify_id
+                else None
+            )
+            reason = report.reason_code.value if report is not None else "no_candidates"
             raise PublishError(
-                f"no verified audio found for track {track.spotify_id or track.title}",
+                "Не удалось найти проверенную аудиоверсию для "
+                f"«{track.artist} — {track.title}». "
+                f"Причина: {_reason_text(reason)}.",
                 status="missing",
             )
         path = Path(acquired.path)

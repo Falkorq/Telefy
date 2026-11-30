@@ -724,6 +724,8 @@ def test_compose_declares_bot_and_local_bot_api() -> None:
     assert "/healthz" in text
     assert "./STATE/telegram-bot-api:/var/lib/telegram-bot-api" in text
     assert "./STATE/telegram-bot-api:/var/lib/telegram-bot-api:ro" in text
+    assert "group_add:" in text
+    assert '"101"' in text
 
 
 def test_runbook_documents_local_api_uid_and_local_logout() -> None:

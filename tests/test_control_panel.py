@@ -90,9 +90,9 @@ def test_dashboard_has_status_table_and_main_buttons(settings: Settings) -> None
     assert "<tg-emoji" in html
     assert "Road &lt;Trip&gt; &amp; More" in html
     assert html.count("Road &lt;Trip&gt; &amp; More") >= 2
-    assert "backfill" in html
-    assert "disabled" in html
-    assert "steady" not in html
+    assert "догрузка" in html
+    assert "выключен" in html
+    assert "активен" not in html
     assert "<b>7</b> из <b>10</b>" in html
     for action in (
         'data="tf:add"',
@@ -116,9 +116,9 @@ def test_main_button_labels_match_spec(settings: Settings) -> None:
     assert ">+ Плейлист</tg-button>" in html
     assert ">♥ Избранное</tg-button>" in html
     assert ">↻ Проверить</tg-button>" in html
-    assert ">📊 Coverage</tg-button>" in html
+    assert ">📊 Покрытие</tg-button>" in html
     assert ">⚙ Настройки</tg-button>" in html
-    assert ">⏸ Пауза</tg-button>" in html
+    assert ">Пауза</tg-button>" in html
 
 
 def test_dashboard_shows_collection_error(settings: Settings) -> None:
@@ -139,9 +139,9 @@ def test_dashboard_shows_collection_error(settings: Settings) -> None:
 def test_premium_emoji_is_used_inside_buttons(settings: Settings) -> None:
     html = make_renderer(settings).dashboard(dashboard((), paused=True))
 
-    assert '<tg-emoji emoji-id="42">+</tg-emoji> Плейлист' in html
-    assert '<tg-emoji emoji-id="42">♥</tg-emoji> Избранное' in html
-    assert '<tg-emoji emoji-id="42">↻</tg-emoji> Проверить' in html
+    assert '<tg-emoji emoji-id="42">➕</tg-emoji> Плейлист' in html
+    assert '<tg-emoji emoji-id="42">❤️</tg-emoji> Избранное' in html
+    assert '<tg-emoji emoji-id="42">🔄</tg-emoji> Проверить' in html
 
 
 def test_dashboard_pause_button_follows_active_state(settings: Settings) -> None:
@@ -158,8 +158,8 @@ def test_dashboard_shows_prod_and_steady_state(settings: Settings) -> None:
     )
 
     assert "прод" in html
-    assert "steady" in html
-    assert "disabled" not in html
+    assert "активен" in html
+    assert "выключен" not in html
 
 
 def test_long_playlist_name_is_truncated_in_buttons(settings: Settings) -> None:

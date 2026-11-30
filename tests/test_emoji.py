@@ -28,7 +28,7 @@ async def test_load_maps_glyphs_to_custom_emoji_ids() -> None:
     bot = FakeStickerBot(
         [
             SimpleNamespace(emoji="🎧", custom_emoji_id="111"),
-            SimpleNamespace(emoji="♥", custom_emoji_id="222"),
+            SimpleNamespace(emoji="❤", custom_emoji_id="222"),
             SimpleNamespace(emoji=None, custom_emoji_id="333"),
             SimpleNamespace(emoji="🎧", custom_emoji_id="444"),
         ]
@@ -66,6 +66,27 @@ async def test_sticker_set_failure_degrades_to_plain_emoji() -> None:
 
     assert resolver.html("🎧") == "🎧"
     assert resolver.html("♥", fallback="♡") == "♡"
+
+
+async def test_variation_selector_aliases_resolve_to_sticker_keys() -> None:
+    bot = FakeStickerBot(
+        [
+            SimpleNamespace(emoji="⚙", custom_emoji_id="555"),
+            SimpleNamespace(emoji="📶", custom_emoji_id="666"),
+        ]
+    )
+    resolver = EmojiResolver(bot)  # type: ignore[arg-type]
+
+    await resolver.load()
+
+    assert (
+        resolver.html("⚙️")
+        == '<tg-emoji emoji-id="555">⚙️</tg-emoji>'
+    )
+    assert (
+        resolver.html("📡")
+        == '<tg-emoji emoji-id="666">📡</tg-emoji>'
+    )
 
 
 async def test_previous_cache_is_cleared_when_reload_fails() -> None:

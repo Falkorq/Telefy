@@ -10,6 +10,20 @@ logger = logging.getLogger(__name__)
 
 STICKER_SET_NAME = "TgAndroidIcons"
 
+# The sticker set uses a few glyphs without the variation selector that UI
+# copy normally carries. Keep the UI readable and resolve these aliases.
+_ALIASES: dict[str, str] = {
+    "+": "➕",
+    "♥": "❤",
+    "↻": "🔄",
+    "⚙️": "⚙",
+    "▶": "⏩",
+    "▶️": "⏩",
+    "🗑️": "🗑",
+    "⚠": "⚠️",
+    "📡": "📶",
+}
+
 
 class EmojiResolver:
     """Map ordinary emoji glyphs to Telegram premium custom emoji IDs.
@@ -46,7 +60,8 @@ class EmojiResolver:
     def html(self, glyph: str, fallback: str | None = None) -> str:
         """Return the premium emoji tag when known, else an ordinary glyph."""
         ordinary = fallback if fallback is not None else glyph
-        emoji_id = self._ids.get(glyph)
+        key = _ALIASES.get(glyph, glyph)
+        emoji_id = self._ids.get(key) or self._ids.get(glyph)
         if emoji_id is None:
             return ordinary
         return f'<tg-emoji emoji-id="{emoji_id}">{glyph}</tg-emoji>'

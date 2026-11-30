@@ -349,6 +349,7 @@ def build_runtime(
         db, settings, client, poller, pause_gate=pause_gate
     )
     emoji = EmojiResolver(bot)
+    sender.emoji = emoji
     renderer = PanelRenderer(emoji, settings)
     dispatcher = create_dispatcher(settings, manual)
     control_handlers = register_control_handlers(

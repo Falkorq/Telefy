@@ -15,7 +15,11 @@ from spotify_bot.config import Settings
 from spotify_bot.db import Database
 from spotify_bot.models import Post, Track, utcnow_iso
 from spotify_bot.queue import JobQueue
-from spotify_bot.telegram.download import FileTooLarge, TelegramFileDownloader
+from spotify_bot.telegram.download import (
+    FileAccessError,
+    FileTooLarge,
+    TelegramFileDownloader,
+)
 from spotify_bot.telegram.manual import (
     IngestRequest,
     ManualIngest,
@@ -545,6 +549,29 @@ async def test_local_api_copy_uses_absolute_path_and_file_name_suffix(
 
     assert destination == settings.inbox_dir / "uniq-1.flac"
     assert destination.read_bytes() == b"flac bytes"
+
+
+@pytest.mark.asyncio
+async def test_local_api_unreadable_file_reports_actionable_error(
+    settings: Settings, fake_bot: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "telegram-bot-api" / "file_1.mp3"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_bytes(b"mp3 bytes")
+    fake_bot.files["file-id"] = SimpleNamespace(
+        file_path=str(source), file_size=source.stat().st_size
+    )
+    downloader = TelegramFileDownloader(fake_bot, settings)
+
+    async def denied(source: Path, destination: Path) -> None:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(downloader, "_copy", denied)
+
+    with pytest.raises(FileAccessError, match="group_add"):
+        await downloader.download("file-id", "uniq-denied", "song.mp3")
+
+    assert not (settings.inbox_dir / "uniq-denied.mp3").exists()
 
 
 @pytest.mark.asyncio

@@ -13,9 +13,9 @@ from .emoji import EmojiResolver
 MAX_BUTTON_LABEL = 32
 MODE_TEST = "тест"
 MODE_PROD = "прод"
-STATE_DISABLED = "disabled"
-STATE_BACKFILL = "backfill"
-STATE_STEADY = "steady"
+STATE_DISABLED = "выключен"
+STATE_BACKFILL = "догрузка"
+STATE_STEADY = "активен"
 
 
 def _escape(value: object) -> str:
@@ -71,21 +71,21 @@ def dashboard_action_rows(
 ) -> tuple[tuple[PanelAction, ...], ...]:
     """Single source of truth for rich buttons and the plain fallback."""
     main = [
-        PanelAction("Плейлист", "tf:add", "primary", "+"),
-        PanelAction("Избранное", "tf:likes", glyph="♥"),
-        PanelAction("Проверить", "tf:sync", glyph="↻"),
-        PanelAction("Coverage", "tf:coverage", glyph="📊"),
-        PanelAction("Настройки", "tf:settings", glyph="⚙️", fallback_glyph="⚙"),
+        PanelAction("Плейлист", "tf:add", "primary", "➕", "+"),
+        PanelAction("Избранное", "tf:likes", glyph="❤️", fallback_glyph="♥"),
+        PanelAction("Проверить", "tf:sync", glyph="🔄", fallback_glyph="↻"),
+        PanelAction("Покрытие", "tf:coverage", glyph="📊"),
+        PanelAction("Настройки", "tf:settings", glyph="⚙"),
         (
             PanelAction(
                 "Продолжить",
                 "tf:resume",
                 "success",
-                "▶️",
+                "⏩",
                 "▶",
             )
             if data.paused
-            else PanelAction("Пауза", "tf:pause", "danger", "⏸️", "⏸")
+            else PanelAction("Пауза", "tf:pause", "danger")
         ),
     ]
     rows: list[tuple[PanelAction, ...]] = [
@@ -97,8 +97,8 @@ def dashboard_action_rows(
         if collection.kind != "playlist":
             continue
         enabled = collection.enabled
-        glyph = "⏸️" if enabled else "▶️"
-        fallback = "⏸" if enabled else "▶"
+        glyph = "🚫" if enabled else "✅"
+        fallback = glyph
         rows.append(
             (
                 PanelAction(
@@ -112,7 +112,6 @@ def dashboard_action_rows(
                     "Удалить",
                     f"tf:pl:{collection.id}:remove",
                     "danger",
-                    "🗑️",
                     "🗑",
                 ),
             )
@@ -166,20 +165,21 @@ class PanelRenderer:
         """Main panel: status, source table and every action."""
         mode = MODE_PROD if data.prod_enabled else MODE_TEST
         if data.paused:
-            status = f"{self.emoji.html('⏸️', '⏸')} Пауза"
+            status = "<b>Пауза</b>"
         else:
-            status = f"{self.emoji.html('▶️')} Активен"
+            status = f"{self.emoji.html('✅')} <b>Активен</b>"
         lines = [
             f"<h1>{self.emoji.html('🎧')} Telefy</h1>",
             (
-                f"<p>{self.emoji.html('📡')} <b>Режим:</b> {mode} · "
+                f"<p>{self.emoji.html('📶')} <b>Режим:</b> {mode} · "
                 f"<b>Канал:</b> <code>{data.active_channel_id}</code> · "
                 f"<b>Статус:</b> {status}</p>"
             ),
         ]
         if notice:
             lines.append(
-                f"<blockquote>{self.emoji.html('✅')} {_escape(notice)}</blockquote>"
+                f"<blockquote>{self.emoji.html('✅')} "
+                f"<b>{_escape(notice)}</b></blockquote>"
             )
 
         lines.append("<table bordered striped compact>")
@@ -238,15 +238,15 @@ class PanelRenderer:
         mode = MODE_PROD if data.prod_enabled else MODE_TEST
         paused = "да" if data.paused else "нет"
         rows = [
-            ("Режим", mode),
+            ("Режим", f"<b>{mode}</b>"),
             ("Канал", f"<code>{data.active_channel_id}</code>"),
-            ("Backfill", f"каждые {_number(self.settings.backfill_interval_min)} мин"),
-            ("Steady", f"каждые {_number(self.settings.steady_interval_h)} ч"),
+            ("Догрузка", f"каждые {_number(self.settings.backfill_interval_min)} мин"),
+            ("Стабильно", f"каждые {_number(self.settings.steady_interval_h)} ч"),
             ("Провайдер", _escape(self.settings.audio_provider_order)),
-            ("Пауза", paused),
+            ("Пауза", f"<b>{paused}</b>"),
         ]
         lines = [
-            f"<h1>{self.emoji.html('⚙️')} Настройки</h1>",
+            f"<h1>{self.emoji.html('⚙')} Настройки</h1>",
             "<table bordered striped compact>",
             "<tr><th>Параметр</th><th>Значение</th></tr>",
         ]
@@ -269,7 +269,7 @@ class PanelRenderer:
     def coverage_panel(self, data: CoverageSummary) -> str:
         """Coverage summary with the first five missing tracks."""
         lines = [
-            f"<h1>{self.emoji.html('📊')} Coverage</h1>",
+            f"<h1>{self.emoji.html('📊')} Покрытие</h1>",
             f"<p><b>{data.percent:.1f}%</b> покрыто</p>",
             (
                 f"<p>Всего: <b>{data.total}</b> · "

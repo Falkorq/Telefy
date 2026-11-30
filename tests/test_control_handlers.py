@@ -353,7 +353,7 @@ async def test_playlist_stays_saved_when_first_sync_fails(
     html = rich_html(bot)
     assert "сохранён" in html
     assert "sync exploded" in html
-    assert "Backfill повторится" in html
+    assert "Догрузка повторится" in html
 
 
 def test_sync_notice_reports_source_errors() -> None:
@@ -444,7 +444,7 @@ async def test_coverage_callback_renders_coverage(
     assert ("coverage", CHANNEL_ID) in control.calls
     assert bot.deleted == [(CHAT_ID, 77)]
     html = rich_html(bot)
-    assert "Coverage" in html
+    assert "Покрытие" in html
     assert "42.5%" in html
     assert 'data="tf:sync"' in html
     assert 'data="tf:home"' in html

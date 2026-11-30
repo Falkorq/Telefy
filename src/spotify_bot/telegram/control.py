@@ -259,7 +259,7 @@ class ControlHandlers:
             notice = (
                 f"Плейлист «{collection.name}» сохранён, но первая "
                 f"синхронизация не удалась: {_error_text(exc)}. "
-                "Backfill повторится при следующей проверке."
+                "Догрузка повторится при следующей проверке."
             )
         else:
             notice = (

@@ -18,6 +18,10 @@ services:
       # Local Bot API files are read by absolute path from this shared volume.
       - ./STATE/telegram-bot-api:/var/lib/telegram-bot-api:ro
       - ./FONTS:/app/FONTS:ro
+    # The local Bot API writes 0640 files owned by gid 101. The bot runs as
+    # uid 1000, so it needs that supplementary group to read manual drops.
+    group_add:
+      - "101"
     depends_on:
       telegram-bot-api:
         condition: service_started

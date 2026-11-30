@@ -23,6 +23,10 @@ class FileTooLarge(Exception):
     """The Telegram file exceeds the configured download limit."""
 
 
+class FileAccessError(Exception):
+    """The local Bot API file exists but the bot cannot read it."""
+
+
 def _safe_stem(value: str) -> str:
     """Keep the Telegram unique id filesystem-safe without changing its shape."""
     cleaned = UNSAFE_NAME_RE.sub("_", value).strip("._-")
@@ -70,9 +74,19 @@ class TelegramFileDownloader:
             and local_path is not None
             and local_path.is_file()
         ):
-            self._check_size(local_path.stat().st_size, limit)
-            self.settings.inbox_dir.mkdir(parents=True, exist_ok=True)
-            await self._copy(local_path, destination)
+            try:
+                self._check_size(local_path.stat().st_size, limit)
+                self.settings.inbox_dir.mkdir(parents=True, exist_ok=True)
+                await self._copy(local_path, destination)
+            except FileTooLarge:
+                raise
+            except PermissionError as exc:
+                destination.unlink(missing_ok=True)
+                raise FileAccessError(
+                    "Локальный Bot API сохранил файл, но бот не может его "
+                    "прочитать. Нужна группа local Bot API (gid 101) в "
+                    "docker-compose: group_add: [\"101\"]."
+                ) from exc
             logger.info("copied local Bot API file to %s", destination)
             return destination
 

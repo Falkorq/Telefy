@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import html
 import logging
 import re
 from collections.abc import Awaitable, Callable
@@ -19,11 +20,12 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import FSInputFile, ReplyParameters
+from aiogram.types import FSInputFile, InputRichMessage, ReplyParameters
 from PIL import Image, ImageOps
 
 from ..config import Settings
 from ..models import Track
+from .emoji import EmojiResolver
 from .links import PlatformLinks, build_caption, fetch_platform_links, format_post_link
 
 MAX_THUMBNAIL_BYTES = 200 * 1024
@@ -78,6 +80,7 @@ class TelegramSender:
         self.bot = bot
         self.http = http
         self.settings = settings
+        self.emoji: EmojiResolver | None = None
         self._chat_usernames: dict[int, str | None] = {}
 
     async def send_post(
@@ -273,11 +276,48 @@ class TelegramSender:
         )
 
     async def notify_owner(self, text: str) -> None:
-        """Send an owner DM; failures are logged and never raised."""
+        """Send an owner DM; rich when premium emoji is available."""
+        if self.emoji is None:
+            try:
+                await self.bot.send_message(self.settings.tg_owner_id, text)
+            except Exception:
+                logger.exception("failed to notify the owner")
+            return
+
+        rich = self._owner_rich(text)
+        send_rich = getattr(self.bot, "send_rich_message", None)
+        if send_rich is not None:
+            try:
+                await send_rich(
+                    chat_id=self.settings.tg_owner_id,
+                    rich_message=InputRichMessage(html=rich),
+                )
+                return
+            except Exception as exc:  # noqa: BLE001 - fallback must still notify
+                logger.info("rich owner notification rejected: %s", exc)
         try:
-            await self.bot.send_message(self.settings.tg_owner_id, text)
+            await self.bot.send_message(
+                self.settings.tg_owner_id,
+                html.escape(text),
+                parse_mode=ParseMode.HTML,
+            )
         except Exception:
             logger.exception("failed to notify the owner")
+
+    def _owner_rich(self, text: str) -> str:
+        """Small, consistent rich message for errors, success and status DMs."""
+        stripped = text.strip()
+        icon = ""
+        rest = stripped
+        for candidate in ("❌", "⚠️", "✅", "ℹ️", "🎧", "🎵"):
+            if stripped.startswith(candidate):
+                icon = self.emoji.html(candidate) if self.emoji is not None else candidate
+                rest = stripped[len(candidate) :].lstrip(" :—-")
+                break
+        body = html.escape(rest, quote=False).replace("\n", "<br/>")
+        if icon:
+            return f"<p>{icon} <b>{body}</b></p>"
+        return f"<p><b>{body}</b></p>"
 
     async def _platform_links(self, track: Track) -> PlatformLinks:
         if not track.spotify_url:

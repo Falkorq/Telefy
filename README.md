@@ -37,7 +37,11 @@ Telefy is a self-hosted Spotify → Telegram publisher.
 
 Open the bot DM and send `/start` (or `/panel`). The panel is owner-only and
 uses Telegram's rich messages: tables, `<tg-button>` actions and custom emoji
-from the `TgAndroidIcons` set (with an ordinary-emoji fallback).
+from the `TgAndroidIcons` set (with an ordinary-emoji fallback). Emoji IDs are
+resolved at runtime; aliases cover the sticker set's missing variation
+selectors (`⚙️` → `⚙`, `♥` → `❤`, `↻` → `🔄`, `📡` → `📶`). Owner success and
+error DMs use the same rich style with a bold title and a human-readable
+reason instead of a raw track id.
 
 - **Paste a playlist link** (`open.spotify.com/playlist/...` or
   `spotify:playlist:...`): Telefy stores it, backfills its existing tracks, then
@@ -201,6 +205,8 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ## Data & safety
 
 - SQLite WAL, foreign keys, atomic `BEGIN IMMEDIATE` job claims
+- The bot container gets supplementary gid `101` from Compose so it can read
+  the `0640` files written by the local Bot API (manual drops)
 - `posts` is unique per `(channel_id, post_key)`; test and prod are separate
   archives
 - `STATE/backup/` keeps 7 daily SQLite backups
@@ -215,7 +221,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           580 passed, 4 skipped
+pytest -q           582 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

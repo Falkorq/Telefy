@@ -118,7 +118,7 @@ class ManualIngest:
             recorded = await self.db.record_manual_ingest(ingest)
         except Exception as exc:
             logger.exception("cannot record manual ingest %s", ingest_key)
-            text = f"Не удалось принять ручной дроп {req.message_id}: {exc}"
+            text = f"❌ Не удалось принять ручной дроп: {exc}"
             await self.sender.notify_owner(text)
             return IngestOutcome("failed", link_id, text)
 
@@ -168,12 +168,12 @@ class ManualIngest:
             )
             return IngestOutcome("queued", spotify_id, message)
         except FileTooLarge as exc:
-            text = f"Публикация отменена: {exc}"
+            text = f"❌ Публикация отменена: {exc}"
             await self._fail(ingest_key, spotify_id, text)
             return IngestOutcome("failed", spotify_id, text)
         except Exception as exc:
             logger.exception("manual ingest %s failed", ingest_key)
-            text = f"Не удалось принять ручной дроп {req.message_id}: {exc}"
+            text = f"❌ Не удалось принять ручной дроп: {exc}"
             await self._fail(ingest_key, spotify_id, text)
             return IngestOutcome("failed", spotify_id, text)
 

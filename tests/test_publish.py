@@ -463,7 +463,9 @@ async def test_publish_missing_audio_marks_job_missing(
     assert await db.scalar("SELECT status FROM jobs WHERE id=?", (job.id,)) == "missing"
     assert await db.scalar("SELECT COUNT(*) FROM posts") == 0
     assert fake_services.sender.calls == []
-    assert fake_services.sender.dm_text
+    assert "Не удалось найти проверенную аудиоверсию" in fake_services.sender.dm_text
+    assert "поиск не дал" in fake_services.sender.dm_text
+    assert track.spotify_id not in fake_services.sender.dm_text
 
 
 @pytest.mark.asyncio
