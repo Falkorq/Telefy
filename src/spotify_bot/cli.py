@@ -38,7 +38,7 @@ from .audio.service import AudioAcquirer
 from .audio.transcode import quality_label
 from .backup import backup_database
 from .card.cover import fetch_cover
-from .card.fonts import FONT_FILES
+from .card.fonts import CJK_FONT_FILE, FONT_FILES
 from .card.layout import CardData
 from .card.render import render_card, render_dry_run
 from .config import Settings, get_settings
@@ -816,11 +816,12 @@ async def _doctor_checks(settings: Settings) -> list[Check]:
         _settings_check(settings),
         _directory_check("inbox dir", settings.inbox_dir),
         _directory_check("state dir", settings.state_dir),
-        _directory_check("fonts dir", settings.fonts_dir),
+        _directory_check("fonts dir", settings.fonts_dir, writable=False),
         _fonts_check(settings.fonts_dir),
         _tool_check("ffmpeg", required=True),
         _tool_check("yt-dlp", required="ytdlp" in settings.provider_order),
         _tool_check("deno", required="ytdlp" in settings.provider_order),
+        _cookies_check(settings),
         await _database_check(settings),
         await _check_channel_admin(settings),
         _disk_check(settings.state_dir),
@@ -838,13 +839,15 @@ def _settings_check(settings: Settings) -> Check:
     return Check("config", True, detail)
 
 
-def _directory_check(name: str, path: Path) -> Check:
+def _directory_check(name: str, path: Path, *, writable: bool = True) -> Check:
     try:
         if not path.exists():
             return Check(name, False, f"missing: {path}")
         if not path.is_dir():
             return Check(name, False, f"not a directory: {path}")
-        if not os.access(path, os.W_OK):
+        if not os.access(path, os.R_OK):
+            return Check(name, False, f"not readable: {path}")
+        if writable and not os.access(path, os.W_OK):
             return Check(name, False, f"not writable: {path}")
     except OSError as exc:
         return Check(name, False, f"{path}: {exc}")
@@ -852,15 +855,14 @@ def _directory_check(name: str, path: Path) -> Check:
 
 
 def _fonts_check(fonts_dir: Path) -> Check:
+    required = [*FONT_FILES.values(), CJK_FONT_FILE]
     missing = [
-        filename
-        for filename in FONT_FILES.values()
-        if not (fonts_dir / filename).is_file()
+        filename for filename in required if not (fonts_dir / filename).is_file()
     ]
     if missing:
         return Check("fonts", False, "missing: " + ", ".join(missing))
     try:
-        for filename in FONT_FILES.values():
+        for filename in required:
             ImageFont.truetype(str(fonts_dir / filename), 24)
     except OSError as exc:
         return Check("fonts", False, f"unreadable font: {exc}")
@@ -870,10 +872,14 @@ def _fonts_check(fonts_dir: Path) -> Check:
         return Check(
             "fonts",
             True,
-            f"{len(FONT_FILES)} Inter faces; Material Symbols missing (vector fallback)",
+            f"{len(FONT_FILES)} Inter faces + Noto CJK; Material Symbols missing",
             warning=True,
         )
-    return Check("fonts", True, f"{len(FONT_FILES)} Inter faces + Material Symbols")
+    return Check(
+        "fonts",
+        True,
+        f"{len(FONT_FILES)} Inter faces + Noto CJK + Material Symbols",
+    )
 
 
 def _find_executable(name: str) -> str | None:
@@ -889,6 +895,50 @@ def _tool_check(name: str, *, required: bool) -> Check:
     return Check(
         name, True, f"{name} not found on PATH (not configured)", warning=True
     )
+
+
+def _cookies_check(settings: Settings) -> Check:
+    """Validate the yt-dlp cookie file without printing any secret value."""
+    if "ytdlp" not in settings.provider_order:
+        return Check("yt-dlp cookies", True, "not required by provider order")
+    path = settings.ytdlp_cookies_file
+    if path is None:
+        return Check(
+            "yt-dlp cookies",
+            True,
+            "not configured; a datacenter IP may be asked to sign in",
+            warning=True,
+        )
+    path = Path(path)
+    if not path.is_file():
+        return Check("yt-dlp cookies", False, f"missing: {path}")
+    try:
+        raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return Check("yt-dlp cookies", False, f"cannot read {path}: {exc}")
+    names: set[str] = set()
+    for line in raw_lines:
+        line = line.removeprefix("#HttpOnly_")
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 6:
+            names.add(parts[5])
+    if not names:
+        return Check("yt-dlp cookies", False, f"no Netscape cookies in {path}")
+    missing_login = "LOGIN_INFO" not in names
+    missing_sapisid = not any(
+        name in {"SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID"}
+        for name in names
+    )
+    if missing_login or missing_sapisid:
+        detail = f"{len(names)} cookies"
+        if missing_login:
+            detail += ", no LOGIN_INFO (not logged in)"
+        if missing_sapisid:
+            detail += ", no SAPISID"
+        return Check("yt-dlp cookies", True, detail, warning=True)
+    return Check("yt-dlp cookies", True, f"{len(names)} cookies, authenticated session")
 
 
 async def _database_check(settings: Settings) -> Check:

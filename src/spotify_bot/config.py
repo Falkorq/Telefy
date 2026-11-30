@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     ytdlp_min_score: float = Field(default=80.0, ge=0, le=100)
     ytdlp_search_cache_ttl_h: float = Field(default=24.0, ge=0)
     ytdlp_negative_cache_ttl_h: float = Field(default=6.0, ge=0)
+    ytdlp_bot_check_cooldown_min: int = Field(default=60, ge=0)
+    ytdlp_proxy: str | None = None
     # Opt-in only for yt-dlp. Local/streamrip/index stay at 3 s.
     ytdlp_duration_tolerance_s: float = Field(default=5.0, ge=3, le=8)
     streamrip_config: Path | None = None

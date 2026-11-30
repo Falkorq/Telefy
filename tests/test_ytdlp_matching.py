@@ -222,6 +222,74 @@ async def test_bot_check_on_one_video_does_not_abort_other_candidates(
     )
 
 
+def test_proxy_is_passed_to_search_info_and_download(tmp_path, track):
+    from spotify_bot.audio.youtube_match import YouTubeCandidate
+
+    provider = YtDlpProvider(tmp_path, proxy="http://127.0.0.1:1080")
+    candidate = YouTubeCandidate(
+        video_id="abc123def45",
+        title=track.title,
+        channel=track.artist,
+        duration_s=216.0,
+        url="https://www.youtube.com/watch?v=abc123def45",
+    )
+
+    for args in (
+        provider.build_search_args(track),
+        provider.build_info_args(candidate),
+        provider.build_download_args(candidate, tmp_path),
+    ):
+        assert args[args.index("--proxy") + 1] == "http://127.0.0.1:1080"
+
+
+async def test_bot_check_cooldown_stops_network_storm(db, track, tmp_path, monkeypatch):
+    provider = YtDlpProvider(
+        tmp_path,
+        db=db,
+        bot_check_cooldown_min=60,
+        retry_backoff_s=0,
+    )
+    calls = 0
+
+    async def fake_run(args, timeout_s):
+        nonlocal calls
+        calls += 1
+        return 1, "", "ERROR: Sign in to confirm you're not a bot"
+
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+
+    first = await provider.acquire_result(track)
+    second = await provider.acquire_result(track)
+
+    assert first.reason is MatchReason.BOT_CHECK
+    assert second.reason is MatchReason.BOT_CHECK
+    assert second.cache_hit is True
+    assert calls == 1
+
+
+async def test_stale_cooldown_from_other_cookies_is_ignored(
+    db, track, tmp_path, monkeypatch
+):
+    provider = YtDlpProvider(tmp_path, db=db, retry_backoff_s=0)
+    await db.set_state(
+        "ytdlp:bot_check",
+        json.dumps({"until": 9999999999, "fingerprint": "old-fingerprint"}),
+    )
+    calls = 0
+
+    async def fake_run(args, timeout_s):
+        nonlocal calls
+        calls += 1
+        return 0, _search_json([]), ""
+
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+
+    result = await provider.acquire_result(track)
+
+    assert calls == 1
+    assert result.reason is MatchReason.NO_CANDIDATES
+
+
 async def test_download_falls_back_to_next_candidate(db, track, tmp_path, monkeypatch):
     provider = YtDlpProvider(tmp_path, db=db, retry_backoff_s=0)
     entries = [

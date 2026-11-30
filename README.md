@@ -185,6 +185,12 @@ Local/streamrip/index remain at 3 s. The image installs `yt-dlp[default]`
 (EJS challenge scripts) alongside Deno; without it some YouTube formats fail
 with a bot check even when cookies are present.
 
+`bot doctor` warns when the cookie file is missing `LOGIN_INFO`/`SAPISID`
+(a partial, logged-out export). For datacenter IPs use a residential
+`YTDLP_PROXY`; after a confirmed bot check Telefy pauses yt-dlp for
+`YTDLP_BOT_CHECK_COOLDOWN_MIN` instead of hammering every queued track.
+Search/full-info/download calls also use the cookie file and proxy.
+
 Every attempt is stored in the `match_reports` table and surfaced by
 `bot coverage` / `--json` / `--csv` with reason codes (`no_candidates`,
 `below_threshold`, `duration_mismatch`, `download_failed`, `bot_check`,
@@ -225,7 +231,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           587 passed, 4 skipped
+pytest -q           592 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

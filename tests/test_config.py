@@ -106,6 +106,8 @@ def test_defaults_and_secrets():
     assert s.ytdlp_min_score == 80.0
     assert s.ytdlp_search_cache_ttl_h == 24.0
     assert s.ytdlp_negative_cache_ttl_h == 6.0
+    assert s.ytdlp_bot_check_cooldown_min == 60
+    assert s.ytdlp_proxy is None
     assert s.ytdlp_duration_tolerance_s == 5.0
     assert s.tz == "Europe/Moscow"
     assert s.log_level == "INFO"

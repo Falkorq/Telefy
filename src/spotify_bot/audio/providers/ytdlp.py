@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 MAX_FULL_INFO_PER_SEARCH: Final = 3
 MAX_DOWNLOAD_ATTEMPTS: Final = 3
 MIN_AUDIO_BYTES: Final = 1024
+BOT_CHECK_STATE_KEY: Final = "ytdlp:bot_check"
 _VIDEO_ID_RE = re.compile(r"[A-Za-z0-9_-]{11}")
 
 
@@ -75,6 +76,8 @@ class YtDlpProvider:
         duration_tolerance_s: float = 5.0,
         search_cache_ttl_h: float = 24.0,
         negative_cache_ttl_h: float = 6.0,
+        bot_check_cooldown_min: int = 60,
+        proxy: str | None = None,
         retry_backoff_s: float = 1.0,
     ) -> None:
         self.tmp_dir = Path(tmp_dir)
@@ -87,11 +90,19 @@ class YtDlpProvider:
         self.duration_tolerance_s = max(3.0, min(8.0, duration_tolerance_s))
         self.search_cache_ttl_h = max(0.0, search_cache_ttl_h)
         self.negative_cache_ttl_h = max(0.0, negative_cache_ttl_h)
+        self.bot_check_cooldown_min = max(0, bot_check_cooldown_min)
+        self.proxy = proxy.strip() if proxy and proxy.strip() else None
         self.retry_backoff_s = max(0.0, retry_backoff_s)
+        proxy_sig = (
+            hashlib.sha256(self.proxy.encode()).hexdigest()[:12]
+            if self.proxy
+            else "none"
+        )
         self.fingerprint = (
             f"{SCORING_VERSION}|n={self.search_results}|"
             f"full={self.full_info_top_n}|min={self.min_score:g}|"
-            f"tol={self.duration_tolerance_s:g}|cookies={_cookie_signature(self.cookies_file)}"
+            f"tol={self.duration_tolerance_s:g}|cookies={_cookie_signature(self.cookies_file)}|"
+            f"proxy={proxy_sig}"
         )
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
 
@@ -103,13 +114,23 @@ class YtDlpProvider:
 
     async def acquire_result(self, track: Track) -> ProviderResult:
         started = time.monotonic()
+        query = candidate_query(track)
+        if await self._cooldown_active():
+            return ProviderResult(
+                source=self.name,
+                reason=MatchReason.BOT_CHECK,
+                query=query,
+                fingerprint=self.fingerprint,
+                cache_hit=True,
+            )
         cached = await self._cached_negative(track)
         if cached is not None:
             return cached
 
-        query = candidate_query(track)
         search = await self._search(track, query)
         if search.reason is not None and not search.candidates:
+            if search.reason is MatchReason.BOT_CHECK:
+                await self._set_cooldown()
             return ProviderResult(
                 source=self.name,
                 reason=search.reason,
@@ -150,7 +171,7 @@ class YtDlpProvider:
                 cache_hit=search.cache_hit,
             )
 
-        return await self._download_ranked(
+        result = await self._download_ranked(
             track,
             query,
             selection,
@@ -158,6 +179,11 @@ class YtDlpProvider:
             started=started,
             cache_hit=search.cache_hit,
         )
+        if result.reason is MatchReason.BOT_CHECK:
+            await self._set_cooldown()
+        elif result.matched:
+            await self._clear_cooldown()
+        return result
 
     # -- commands -------------------------------------------------------
 
@@ -174,6 +200,8 @@ class YtDlpProvider:
         ]
         if self.cookies_file is not None:
             args.extend(["--cookies", str(self.cookies_file)])
+        if self.proxy:
+            args.extend(["--proxy", self.proxy])
         args.append(f"ytsearch{self.search_results}:{candidate_query(track)}")
         return args
 
@@ -190,6 +218,8 @@ class YtDlpProvider:
         ]
         if self.cookies_file is not None:
             args.extend(["--cookies", str(self.cookies_file)])
+        if self.proxy:
+            args.extend(["--proxy", self.proxy])
         args.append(candidate.url or _watch_url(candidate.video_id))
         return args
 
@@ -217,6 +247,8 @@ class YtDlpProvider:
         ]
         if self.cookies_file is not None:
             args.extend(["--cookies", str(self.cookies_file)])
+        if self.proxy:
+            args.extend(["--proxy", self.proxy])
         args.append(candidate.url or _watch_url(candidate.video_id))
         return args
 
@@ -470,6 +502,47 @@ class YtDlpProvider:
                 shutil.rmtree(work_dir, ignore_errors=True)
 
     # -- cache ----------------------------------------------------------
+
+    async def _cooldown_active(self) -> bool:
+        """Stop hammering YouTube after a confirmed bot check.
+
+        The state stores the cookie/proxy fingerprint. Refreshing cookies
+        changes it, so a new session is retried immediately.
+        """
+        if self.db is None or self.bot_check_cooldown_min <= 0:
+            return False
+        raw = await self.db.get_state(BOT_CHECK_STATE_KEY)
+        if not raw:
+            return False
+        try:
+            payload = json.loads(raw)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        if payload.get("fingerprint") != self.fingerprint:
+            return False
+        try:
+            until = float(str(payload.get("until")))
+        except (TypeError, ValueError):
+            return False
+        return time.time() < until
+
+    async def _set_cooldown(self) -> None:
+        if self.db is None or self.bot_check_cooldown_min <= 0:
+            return
+        until = time.time() + self.bot_check_cooldown_min * 60
+        await self.db.set_state(
+            BOT_CHECK_STATE_KEY,
+            json.dumps({"until": until, "fingerprint": self.fingerprint}),
+        )
+
+    async def _clear_cooldown(self) -> None:
+        if self.db is None:
+            return
+        raw = await self.db.get_state(BOT_CHECK_STATE_KEY)
+        if raw:
+            await self.db.set_state(BOT_CHECK_STATE_KEY, "")
 
     async def _cached_negative(self, track: Track) -> ProviderResult | None:
         if self.db is None or self.negative_cache_ttl_h <= 0:

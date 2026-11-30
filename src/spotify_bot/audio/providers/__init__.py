@@ -52,6 +52,8 @@ def build_providers(
             duration_tolerance_s=settings.ytdlp_duration_tolerance_s,
             search_cache_ttl_h=settings.ytdlp_search_cache_ttl_h,
             negative_cache_ttl_h=settings.ytdlp_negative_cache_ttl_h,
+            bot_check_cooldown_min=settings.ytdlp_bot_check_cooldown_min,
+            proxy=settings.ytdlp_proxy,
         ),
     }
     providers: list[AudioProvider] = []

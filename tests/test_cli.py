@@ -916,10 +916,17 @@ def test_doctor_reports_checks_and_exits_zero(
 
 
 def test_doctor_prod_enabled_is_ok_not_warning(
-    monkeypatch: pytest.MonkeyPatch, settings: Settings
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, tmp_path: Path
 ) -> None:
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t9999999999\tSAPISID\tvalue\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t9999999999\tLOGIN_INFO\tvalue\n",
+        encoding="utf-8",
+    )
     settings = _settings_with_fonts(settings).model_copy(
-        update={"prod_enabled": True}
+        update={"prod_enabled": True, "ytdlp_cookies_file": cookies}
     )
     monkeypatch.setattr(cli, "get_settings", lambda: settings)
 
@@ -954,6 +961,31 @@ def test_doctor_fails_on_missing_fonts(
     assert result.exit_code == 1, result.output
     assert "[fail] fonts" in result.output
     assert "1 failure" in result.output
+
+
+def test_cookies_check_warns_without_login_info(settings: Settings, tmp_path: Path) -> None:
+    cookies = tmp_path / "cookies.txt"
+    cookies.write_text(
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t9999999999\tSAPISID\tvalue\n",
+        encoding="utf-8",
+    )
+    settings.ytdlp_cookies_file = cookies
+
+    check = cli._cookies_check(settings)
+
+    assert check.ok is True
+    assert check.warning is True
+    assert "LOGIN_INFO" in check.detail
+
+
+def test_cookies_check_fails_for_missing_file(settings: Settings, tmp_path: Path) -> None:
+    settings.ytdlp_cookies_file = tmp_path / "missing-cookies.txt"
+
+    check = cli._cookies_check(settings)
+
+    assert check.ok is False
+    assert "missing" in check.detail
 
 
 def test_doctor_missing_ffmpeg_fails(
