@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <b>English</b> · <a href="README.ru.md">Русский</a>
+</p>
+
 <h1>Telefy</h1>
 
 **Spotify → Telegram, beautifully.**
@@ -14,7 +18,9 @@ one audio file, zero manual filing.
 [![Quality](https://img.shields.io/badge/quality-clean-2ea44f?style=flat-square)](#tests)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
-<img src="docs/preview/card-mockup.png" alt="Telefy post card preview" width="820" />
+<img src="docs/preview/card-real.png" alt="Real Telefy card: I Don't Care by VIOLENT VIRA" width="820" />
+
+<sub>Real card rendered by Telefy · 1440×1080</sub>
 
 </div>
 
@@ -344,7 +350,7 @@ src/spotify_bot/
 └── scheduler.py  backfill, steady posts, cleanup, recovery
 
 tests/            unit + mocked end-to-end suite
-docs/preview/     README card mockup
+docs/preview/     README card preview
 scripts/          gate scripts and benchmarks
 ```
 
