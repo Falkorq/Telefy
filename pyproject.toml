@@ -28,7 +28,7 @@ audio = [
 ]
 # streamrip is deliberately not in this extra: streamrip 2.x pins Pillow<11,
 # while the card renderer needs Pillow>=11. Docker installs it in its own venv;
-# for local development use a separate venv (see README.md / docs/RUNBOOK.md).
+# for local development use a separate venv (see README.md).
 dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",

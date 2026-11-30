@@ -1,6 +1,5 @@
 # Automated gates for local development and CI. Live Telegram/Spotify gates
-# (test channel, production switch) are manual and require real credentials;
-# see docs/RUNBOOK.md.
+# (test channel, production switch) are manual and require real credentials.
 $ErrorActionPreference = "Stop"
 Set-StrictMode -Version Latest
 

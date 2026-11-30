@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Automated gates for local development and CI. Live Telegram/Spotify gates
-# (test channel, production switch) are manual and require real credentials;
-# see docs/RUNBOOK.md.
+# (test channel, production switch) are manual and require real credentials.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

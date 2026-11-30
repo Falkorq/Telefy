@@ -10,7 +10,7 @@ one audio file, zero manual filing.
 [![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![aiogram](https://img.shields.io/badge/aiogram-3.34-2CA5E0?style=flat-square&logo=telegram&logoColor=white)](https://docs.aiogram.dev/)
 [![Docker](https://img.shields.io/badge/Docker-ready-2496ED?style=flat-square&logo=docker&logoColor=white)](docker-compose.yml)
-[![Tests](https://img.shields.io/badge/tests-606_passed-2ea44f?style=flat-square)](#tests)
+[![Tests](https://img.shields.io/badge/tests-605_passed-2ea44f?style=flat-square)](#tests)
 [![Quality](https://img.shields.io/badge/quality-clean-2ea44f?style=flat-square)](#tests)
 [![License](https://img.shields.io/badge/license-MIT-2ea44f?style=flat-square)](LICENSE)
 
@@ -36,7 +36,6 @@ one audio file, zero manual filing.
 - [Card design](#card-design)
 - [Tests](#tests)
 - [Project layout](#project-layout)
-- [Docs](#docs)
 - [License](#license)
 
 ## What it does
@@ -319,7 +318,7 @@ the `0640` files written by the local Bot API for manual drops.
 |---|---|
 | `ruff check .` | clean |
 | `mypy .` | clean (54 source files) |
-| `pytest -q` | **606 passed, 4 skipped** |
+| `pytest -q` | **605 passed, 4 skipped** |
 | `bot render --dry-run` | 3 PNGs verified at 1440×1080 |
 
 The suite includes unit tests, a mocked end-to-end pipeline with real SQLite and
@@ -345,20 +344,9 @@ src/spotify_bot/
 └── scheduler.py  backfill, steady posts, cleanup, recovery
 
 tests/            unit + mocked end-to-end suite
-docs/             design notes, runbook, roadmap, reports
+docs/preview/     README card mockup
 scripts/          gate scripts and benchmarks
 ```
-
-## Docs
-
-| Document | What is inside |
-|---|---|
-| [Design](docs/superpowers/specs/2026-11-29-spotify-bot-design.md) | Original architecture and matching design |
-| [Control bot design](docs/superpowers/specs/2026-11-29-telefy-control-bot-design.md) | Owner panel and rich-message design |
-| [Decisions](docs/DECISIONS.md) | Trade-offs and implementation decisions |
-| [Runbook](docs/RUNBOOK.md) | Deployment, operations, backups, troubleshooting |
-| [Roadmap](docs/ROADMAP.md) | Planned work |
-| [Final report](docs/REPORT.md) | Delivery notes and verification summary |
 
 ## License
 

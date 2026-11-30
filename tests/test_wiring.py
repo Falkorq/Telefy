@@ -751,16 +751,6 @@ def test_compose_declares_bot_and_local_bot_api() -> None:
     assert '"101"' in text
 
 
-def test_runbook_documents_local_api_uid_and_local_logout() -> None:
-    text = (REPO_ROOT / "docs" / "RUNBOOK.md").read_text(encoding="utf-8")
-
-    assert "chown -R 101:101 STATE/telegram-bot-api" in text
-    assert "telegram-bot-api:8081/bot${TG_BOT_TOKEN}/logOut" in text
-    assert "STREAMRIP_CONFIG" in text
-    assert "TIDAL_USERNAME" not in text
-    assert "non-audio" in text.lower()
-
-
 def test_public_api_override_disables_local_mode() -> None:
     text = (REPO_ROOT / "compose.public-api.yml").read_text(encoding="utf-8")
 
