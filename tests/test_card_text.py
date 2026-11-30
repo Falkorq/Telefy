@@ -10,7 +10,13 @@ import pytest
 from PIL import Image, ImageDraw
 
 from spotify_bot.card import CardData, chip_labels, icons
-from spotify_bot.card.fonts import fit_line, fit_title, load_font
+from spotify_bot.card.fonts import (
+    fit_line,
+    fit_title,
+    has_cjk,
+    load_font,
+    load_font_for_text,
+)
 from spotify_bot.card.layout import format_duration
 from spotify_bot.card.palette import PRIMARY
 
@@ -78,6 +84,18 @@ def test_load_font_rejects_unknown_weight() -> None:
         load_font(40, "ultra-heavy")
 
 
+def test_cjk_text_uses_noto_sans_jp_fallback() -> None:
+    assert has_cjk("ネココタマツリ")
+    assert has_cjk("スーパーあまねりお")
+    assert has_cjk("你好")
+    assert has_cjk("안녕")
+    assert not has_cjk("Tame Impala — Currents")
+    font = load_font_for_text("ネココタマツリ", 40, "bold")
+    assert font.getname()[0] == "Noto Sans JP"
+    assert font.getname()[1] == "Bold"
+    assert font.getlength("ネココタマツリ") > 0
+
+
 def test_bundled_fonts_and_codepoints_are_present() -> None:
     for name in (
         "Inter-Regular.ttf",
@@ -85,6 +103,7 @@ def test_bundled_fonts_and_codepoints_are_present() -> None:
         "Inter-SemiBold.ttf",
         "Inter-Bold.ttf",
         "MaterialSymbolsRounded.ttf",
+        "NotoSansJP-VariableFont_wght.ttf",
     ):
         path = FONTS_DIR / name
         assert path.is_file(), name
@@ -103,6 +122,7 @@ def test_bundled_fonts_and_codepoints_are_present() -> None:
     } <= set(codepoints)
     assert (FONTS_DIR / "LICENSES" / "Inter-OFL.txt").is_file()
     assert (FONTS_DIR / "LICENSES" / "MaterialSymbols-Apache-2.0.txt").is_file()
+    assert (FONTS_DIR / "LICENSES" / "NotoSansJP-OFL.txt").is_file()
 
 
 def test_draw_icon_uses_material_symbols() -> None:

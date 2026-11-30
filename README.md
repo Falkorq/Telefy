@@ -201,7 +201,8 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 - `#F9F9FF` canvas, white surface, periwinkle blobs, mint wave
 - 8 chips: year, duration, explicit, quality + album type, track number, total
   tracks, disc
-- Inter + Material Symbols Rounded, bundled with licenses; no internet needed
+- Inter for Latin/Cyrillic and Noto Sans JP for Japanese/Chinese/Korean text,
+  plus Material Symbols Rounded; all bundled with licenses, no internet needed
   at render time
 - `bot render --dry-run` verifies three fixture cards at exactly 1440×1080
 
@@ -224,7 +225,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           585 passed, 4 skipped
+pytest -q           587 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

@@ -146,5 +146,20 @@ def test_render_does_not_mutate_card_data(tmp_path: Path, card_data: CardData) -
     assert card_data == untouched
 
 
+def test_render_japanese_title_and_artist(tmp_path: Path, card_data: CardData) -> None:
+    localized = replace(
+        card_data,
+        title="ネココタマツリ",
+        artist="COOL&CREATE",
+        album="スーパーあまねりお (COOL&CREATE 東方ボーカルコレクションII)",
+    )
+
+    out = render_card(localized, FONTS_DIR, tmp_path / "card-jp.png")
+
+    assert out.is_file()
+    with Image.open(out) as image:
+        assert image.size == (1440, 1080)
+
+
 def test_render_dry_run_with_no_fixtures_returns_empty(tmp_path: Path) -> None:
     assert render_dry_run(FONTS_DIR, tmp_path, fixtures=[]) == []

@@ -28,6 +28,27 @@ FONT_FILES = {
     "bold": "Inter-Bold.ttf",
 }
 
+CJK_FONT_FILE = "NotoSansJP-VariableFont_wght.ttf"
+_CJK_WEIGHTS = {
+    "regular": "Regular",
+    "medium": "Medium",
+    "semibold": "SemiBold",
+    "bold": "Bold",
+}
+
+# Inter covers Latin, Greek and Cyrillic but not CJK. Noto Sans JP covers
+# Japanese, Chinese, Korean, Latin and Cyrillic, so one fallback font is
+# enough for mixed Spotify titles.
+_CJK_RANGES = (
+    (0x2E80, 0x2FFF),   # CJK radicals, Kangxi
+    (0x3000, 0x30FF),   # CJK punctuation, Hiragana, Katakana
+    (0x3400, 0x4DBF),   # CJK Extension A
+    (0x4E00, 0x9FFF),   # CJK Unified Ideographs
+    (0xAC00, 0xD7AF),   # Hangul syllables
+    (0xF900, 0xFAFF),   # CJK compatibility ideographs
+    (0xFF00, 0xFFEF),   # Fullwidth forms
+)
+
 _WEIGHT_ALIASES = {
     "regular": "regular",
     "normal": "regular",
@@ -77,6 +98,25 @@ def _cached_font(path: str, size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, size)
 
 
+@lru_cache(maxsize=64)
+def _cached_cjk_font(path: str, size: int, weight: str) -> ImageFont.FreeTypeFont:
+    font = ImageFont.truetype(path, size)
+    try:
+        font.set_variation_by_name(_CJK_WEIGHTS[weight])
+    except (OSError, ValueError):
+        # Static builds and older FreeType do not expose named variations.
+        pass
+    return font
+
+
+def has_cjk(text: str) -> bool:
+    """Return True when ``text`` needs the CJK fallback font."""
+    return any(
+        any(start <= ord(char) <= end for start, end in _CJK_RANGES)
+        for char in text
+    )
+
+
 def load_font(size: int, weight: str = "regular") -> ImageFont.FreeTypeFont:
     """Load an Inter font at an exact pixel size.
 
@@ -96,6 +136,26 @@ def load_font(size: int, weight: str = "regular") -> ImageFont.FreeTypeFont:
             f"font file not found: {path}; run scripts/vendor_material_symbols.py"
         )
     return _cached_font(str(path), size)
+
+
+def load_font_for_text(
+    text: str, size: int, weight: str = "regular"
+) -> ImageFont.FreeTypeFont:
+    """Load Inter, or Noto Sans JP when the string contains CJK characters."""
+    if not has_cjk(text):
+        return load_font(size, weight)
+    if size <= 0:
+        raise ValueError(f"font size must be positive, got {size}")
+    normalized = _WEIGHT_ALIASES.get(weight.strip().lower())
+    if normalized is None:
+        choices = ", ".join(sorted(FONT_FILES))
+        raise ValueError(f"unknown font weight {weight!r}; choose one of {choices}")
+    path = get_fonts_dir() / CJK_FONT_FILE
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"CJK fallback font not found: {path}; see FONTS/NotoSansJP-OFL.txt"
+        )
+    return _cached_cjk_font(str(path), size, normalized)
 
 
 def _wrap_text(
@@ -169,7 +229,7 @@ def fit_title(
         raise ValueError("max_lines must be at least 1")
     max_width_px = px(max_width)
     for size in TITLE_SIZES:
-        font = load_font(px(size), "bold")
+        font = load_font_for_text(text, px(size), "bold")
         lines = _wrap_text(draw, text, font, max_width_px)
         if len(lines) <= max_lines and all(
             draw.textlength(line, font=font) <= max_width_px for line in lines
@@ -177,7 +237,7 @@ def fit_title(
             return font, lines, size
 
     size = TITLE_SIZES[-1]
-    font = load_font(px(size), "bold")
+    font = load_font_for_text(text, px(size), "bold")
     lines = _wrap_text(draw, text, font, max_width_px)
     truncated = len(lines) > max_lines
     if truncated:
@@ -200,8 +260,8 @@ def fit_line(
         raise ValueError("sizes must not be empty")
     max_width_px = px(max_width)
     for size in sizes:
-        font = load_font(px(size), weight)
+        font = load_font_for_text(text, px(size), weight)
         if draw.textlength(text, font=font) <= max_width_px:
             return font, text
-    font = load_font(px(sizes[-1]), weight)
+    font = load_font_for_text(text, px(sizes[-1]), weight)
     return font, _ellipsize(draw, text, font, max_width_px)
