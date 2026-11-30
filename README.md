@@ -20,7 +20,10 @@ Telefy is a self-hosted Spotify → Telegram publisher.
   backfill/steady schedule.
 - **Manual drops are welcome.** Drop an audio file or a Spotify track link into
   the channel; Telefy detects it, publishes the formatted post, and removes the
-  raw message only after the photo and audio are safely sent.
+  raw message only after the photo and audio are safely sent. For tag-only
+  files it retries Spotify search with a normalized title (so
+  `(Ft …)`/`feat.` does not hide the track) and falls back to embedded ID3/MP4/
+  FLAC artwork when the album cover is only in the file.
 - **It measures coverage.** ISRC → normalized tags → RapidFuzz + duration, with
   `bot coverage` and `reports/missing.csv` instead of guessing about the
   library.
@@ -221,7 +224,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           582 passed, 4 skipped
+pytest -q           585 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

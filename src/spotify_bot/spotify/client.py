@@ -15,6 +15,7 @@ from rapidfuzz import fuzz
 
 from ..models import Track, TrackSource
 from .auth import SpotifyAuthError
+from .normalize import normalize_text
 
 API_BASE = "https://api.spotify.com/v1"
 MAX_RETRIES = 5
@@ -31,7 +32,6 @@ class TokenProvider(Protocol):
     async def __call__(self, *, force: bool = False) -> str: ...
 
 
-_WORD_CHARS = re.compile(r"[\W_]+", re.UNICODE)
 _ISRC_CHARS = re.compile(r"[^A-Z0-9]+")
 _PLAYLIST_URL_RE = re.compile(
     r"(?:https?://)?open\.spotify\.com/(?:intl-[a-z-]+/)?playlist/([A-Za-z0-9]+)",
@@ -76,13 +76,35 @@ def parse_playlist_id(text: str) -> str | None:
     return None
 
 
-def _norm(value: str) -> str:
-    """Lowercase a value and drop punctuation and whitespace."""
-    return _WORD_CHARS.sub("", value.casefold())
-
-
 def _norm_isrc(value: str) -> str:
     return _ISRC_CHARS.sub("", value.upper())
+
+
+def _search_queries(title: str, artist: str) -> list[str]:
+    """Search variants from most specific to tolerant.
+
+    Spotify's field query treats parentheses literally: a filename tag like
+    ``Girl You Loud (Ft Chris Brown)`` returns nothing under ``track:`` even
+    though the clean title matches. Try the raw variant first, then the
+    normalized title that drops featured artists and bracketed noise.
+    """
+    raw_title = title.strip()
+    clean_title = normalize_text(raw_title)
+    artists = artist.strip()
+    variants: list[str] = []
+    seen: set[str] = set()
+    for value in (raw_title, clean_title):
+        key = value.casefold()
+        if value and key not in seen:
+            variants.append(value)
+            seen.add(key)
+    queries: list[str] = []
+    if artists:
+        for value in variants:
+            queries.append(f"track:{value} artist:{artists}")
+    for value in variants:
+        queries.append(" ".join(part for part in (value, artists) if part))
+    return list(dict.fromkeys(query for query in queries if query))
 
 
 def _as_int(value: Any) -> int | None:
@@ -273,16 +295,15 @@ class SpotifyClient:
                 if candidate_isrc and _norm_isrc(candidate_isrc) == wanted_isrc:
                     return _track_from_json(candidate)
 
-        query_parts: list[str] = []
-        if title.strip():
-            query_parts.append(f"track:{title.strip()}")
-        if artist.strip():
-            query_parts.append(f"artist:{artist.strip()}")
-        if not query_parts:
+        if not title.strip() and not artist.strip():
             return None
 
-        candidates = await self._search(" ".join(query_parts))
-        return self._pick_best(candidates, title, artist, duration_ms)
+        for query in _search_queries(title, artist):
+            candidates = await self._search(query)
+            picked = self._pick_best(candidates, title, artist, duration_ms)
+            if picked is not None:
+                return picked
+        return None
 
     async def iter_liked(self) -> AsyncIterator[TrackSourceItem]:
         offset = 0
@@ -385,9 +406,9 @@ class SpotifyClient:
         artist: str,
         duration_ms: int | None,
     ) -> Track | None:
-        target_title = _norm(title)
-        target_artist = _norm(artist)
-        target_text = f"{title} {artist}"
+        target_title = normalize_text(title)
+        target_artist = normalize_text(artist)
+        target_text = normalize_text(f"{title} {artist}")
         best: dict[str, Any] | None = None
         best_score = -1.0
 
@@ -399,15 +420,17 @@ class SpotifyClient:
                 if abs(candidate_duration - duration_ms) > DURATION_TOLERANCE_MS:
                     continue
 
-            candidate_title = _norm(str(candidate.get("name") or ""))
-            candidate_artist = _norm(_artist_name(candidate))
+            candidate_title = normalize_text(str(candidate.get("name") or ""))
+            candidate_artist = normalize_text(_artist_name(candidate))
             if candidate_title == target_title and candidate_artist == target_artist:
                 return _track_from_json(candidate)
 
             score = float(
                 fuzz.token_set_ratio(
                     target_text,
-                    f"{candidate.get('name') or ''} {_artist_name(candidate)}",
+                    normalize_text(
+                        f"{candidate.get('name') or ''} {_artist_name(candidate)}"
+                    ),
                 )
             )
             if score > best_score:

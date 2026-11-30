@@ -16,7 +16,7 @@ import httpx
 from .audio.analyze import analyze_file
 from .audio.service import AudioAcquirer
 from .audio.transcode import ensure_playable_audio, quality_label, tag_audio
-from .card.cover import fetch_cover
+from .card.cover import extract_embedded_cover, fetch_cover
 from .card.layout import CardData
 from .config import Settings
 from .db import Database
@@ -262,9 +262,12 @@ class PublishService:
                     else MANUAL_SOURCE_NAME
                 )
             )
-            cover = await fetch_cover(
-                track, self.http, self.settings.state_dir / "cache" / "covers"
-            )
+            cover_cache = self.settings.state_dir / "cache" / "covers"
+            cover = await fetch_cover(track, self.http, cover_cache)
+            if cover is None:
+                cover = extract_embedded_cover(
+                    audio_source, cover_cache, f"local-{post_key}"
+                )
             card_data = CardData(
                 title=track.title,
                 artist=track.artist,

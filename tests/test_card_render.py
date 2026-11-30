@@ -7,12 +7,20 @@ from pathlib import Path
 
 import httpx
 import pytest
+from mutagen.id3 import APIC, ID3
 from PIL import Image
 
-from spotify_bot.card import CardData, fetch_cover, render_card, render_dry_run
+from spotify_bot.card import (
+    CardData,
+    extract_embedded_cover,
+    fetch_cover,
+    render_card,
+    render_dry_run,
+)
 from spotify_bot.card.render import dry_run_fixtures
 
 FONTS_DIR = Path(__file__).resolve().parents[1] / "FONTS"
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def test_render_size_and_palette(tmp_path: Path, card_data: CardData) -> None:
@@ -97,6 +105,39 @@ async def test_cover_empty_response_returns_none(
     async with httpx.AsyncClient() as http:
         assert await fetch_cover(track, http, tmp_path) is None
     assert not (tmp_path / "sp-track-1.jpg").exists()
+
+
+def test_extract_embedded_cover_from_mp3(tmp_path: Path) -> None:
+    audio = tmp_path / "track.mp3"
+    frame = bytes([0xFF, 0xFB, 0x90, 0x00]) + b"\x00" * 413
+    audio.write_bytes(frame * 40)
+    tags = ID3()
+    tags.add(
+        APIC(
+            encoding=3,
+            mime="image/png",
+            type=3,
+            desc="",
+            data=(FIXTURES / "cover.png").read_bytes(),
+        )
+    )
+    tags.save(audio)
+
+    cover = extract_embedded_cover(audio, tmp_path / "cache", "local-file:1")
+
+    assert cover is not None
+    with Image.open(cover) as image:
+        assert image.format == "PNG"
+        assert image.width > 0
+
+
+def test_extract_embedded_cover_without_artwork_returns_none(tmp_path: Path) -> None:
+    audio = tmp_path / "track.mp3"
+    frame = bytes([0xFF, 0xFB, 0x90, 0x00]) + b"\x00" * 413
+    audio.write_bytes(frame * 40)
+    ID3().save(audio)
+
+    assert extract_embedded_cover(audio, tmp_path / "cache", "local-file:2") is None
 
 
 def test_render_does_not_mutate_card_data(tmp_path: Path, card_data: CardData) -> None:

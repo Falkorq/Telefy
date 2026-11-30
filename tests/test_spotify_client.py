@@ -142,6 +142,49 @@ async def test_search_track_falls_back_to_title_and_artist(http, respx_mock):
 
 
 @pytest.mark.asyncio
+async def test_search_track_retries_with_cleaned_featured_title(http, respx_mock):
+    def handler(request: httpx.Request) -> httpx.Response:
+        query = request.url.params["q"]
+        if query.startswith("isrc:") or "(Ft" in query:
+            return httpx.Response(200, json={"tracks": {"items": []}})
+        if query == "track:girl you loud artist:Tyga":
+            return httpx.Response(
+                200,
+                json={
+                    "tracks": {
+                        "items": [
+                            track_payload(
+                                "girl",
+                                title="Girl You Loud",
+                                artist="Chris Brown, Tyga",
+                                duration_ms=213_398,
+                            )
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(200, json={"tracks": {"items": []}})
+
+    route = respx_mock.get(f"{API}/search").mock(side_effect=handler)
+    client = SpotifyClient(http, fake_token)
+
+    result = await client.search_track(
+        None,
+        "Girl You Loud (Ft Chris Brown)",
+        "Tyga",
+        duration_ms=213_591,
+    )
+
+    assert result is not None
+    assert result.spotify_id == "girl"
+    queries = [call.request.url.params["q"] for call in route.calls]
+    assert queries == [
+        "track:Girl You Loud (Ft Chris Brown) artist:Tyga",
+        "track:girl you loud artist:Tyga",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_search_track_prefers_fuzzy_match_within_duration(http, respx_mock):
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -194,7 +237,7 @@ async def test_search_track_returns_none_when_nothing_scores(http, respx_mock):
     result = await client.search_track("USQE91500001", "Nope", "Nobody")
 
     assert result is None
-    assert len(route.calls) == 2
+    assert len(route.calls) == 3
 
 
 @pytest.mark.asyncio
@@ -680,12 +723,14 @@ async def test_non_retryable_error_raises(http, respx_mock):
     assert exc_info.value.response.status_code == 404
 
 
-def test_norm_strips_case_punctuation_and_whitespace():
-    assert client_module._norm("  The Less I Know the Better! ") == (
-        "thelessiknowthebetter"
+def test_normalize_text_strips_case_punctuation_and_whitespace():
+    from spotify_bot.spotify.normalize import normalize_text
+
+    assert normalize_text("  The Less I Know the Better! ") == (
+        "the less i know the better"
     )
     assert (
-        client_module._norm("Tame Impala")
-        == client_module._norm("TAME  IMPALA")
-        == "tameimpala"
+        normalize_text("Tame Impala")
+        == normalize_text("TAME  IMPALA")
+        == "tame impala"
     )

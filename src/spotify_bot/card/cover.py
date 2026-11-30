@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import math
 import os
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import httpx
+import mutagen
+from mutagen.flac import FLAC
+from mutagen.id3 import ID3
+from mutagen.mp4 import MP4
 from PIL import Image, ImageDraw, ImageOps
 
 from ..models import Track
@@ -58,6 +64,70 @@ async def fetch_cover(track: Track, http: httpx.AsyncClient, cache_dir: Path) ->
         return target
     except Exception as exc:  # noqa: BLE001 - a cover failure must never break publishing
         _LOGGER.warning("could not fetch cover for %s: %s", track.spotify_id, exc)
+        if temp_path is not None:
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return None
+
+
+def extract_embedded_cover(
+    audio_path: Path, cache_dir: Path, key: str
+) -> Path | None:
+    """Save embedded ID3/MP4/FLAC artwork for a manual drop.
+
+    A manual file has no Spotify URL, but it often carries the album cover in
+    its tags. The extracted image follows the same cache/validation rules as a
+    downloaded cover and is never allowed to fail the publication.
+    """
+    audio_path = Path(audio_path)
+    try:
+        audio = mutagen.File(audio_path)
+    except Exception as exc:  # noqa: BLE001 - unreadable tags must not block
+        _LOGGER.warning("could not read tags for embedded cover %s: %s", audio_path, exc)
+        return None
+    if audio is None:
+        return None
+
+    data: bytes | None = None
+    try:
+        if isinstance(audio, MP4):
+            tags: Any = audio.tags or {}
+            covers = tags.get("covr")
+            if covers:
+                data = bytes(covers[0])
+        elif isinstance(audio, FLAC):
+            if audio.pictures:
+                data = bytes(audio.pictures[0].data)
+        elif isinstance(audio.tags, ID3):
+            pictures = audio.tags.getall("APIC")
+            if pictures:
+                data = bytes(pictures[0].data)
+    except Exception as exc:  # noqa: BLE001 - malformed artwork is optional
+        _LOGGER.warning("could not extract embedded cover from %s: %s", audio_path, exc)
+        return None
+
+    if not data:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            image.verify()
+    except (OSError, ValueError) as exc:
+        _LOGGER.warning("embedded cover in %s is not an image: %s", audio_path, exc)
+        return None
+
+    cache_dir = Path(cache_dir)
+    target = cache_dir / _cache_name(key)
+    temp_path: Path | None = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = cache_dir / f".{target.name}.{uuid4().hex}.tmp"
+        temp_path.write_bytes(data)
+        os.replace(temp_path, target)
+        return target
+    except Exception as exc:  # noqa: BLE001 - cover extraction is best effort
+        _LOGGER.warning("could not cache embedded cover for %s: %s", audio_path, exc)
         if temp_path is not None:
             try:
                 temp_path.unlink(missing_ok=True)
