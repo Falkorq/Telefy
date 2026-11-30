@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import re
 import shutil
 import tempfile
@@ -590,6 +591,30 @@ class YtDlpProvider:
         return f"ytsearch:{digest}"
 
     async def _run_with_retry(
+        self, args: list[str], timeout_s: int
+    ) -> tuple[int, str, str]:
+        # yt-dlp rewrites the cookie file after each request. Passing the
+        # authenticated source directly lets it drop LOGIN_INFO/SAPISID on
+        # some runs, so every invocation gets a disposable copy instead.
+        cookie_copy: Path | None = None
+        if self.cookies_file is not None and self.cookies_file.is_file():
+            fd, name = tempfile.mkstemp(
+                prefix="cookies-", suffix=".txt", dir=self.tmp_dir
+            )
+            os.close(fd)
+            cookie_copy = Path(name)
+            await asyncio.to_thread(shutil.copyfile, self.cookies_file, cookie_copy)
+            args = [
+                str(cookie_copy) if str(value) == str(self.cookies_file) else value
+                for value in args
+            ]
+        try:
+            return await self._run_with_retry_inner(args, timeout_s)
+        finally:
+            if cookie_copy is not None:
+                cookie_copy.unlink(missing_ok=True)
+
+    async def _run_with_retry_inner(
         self, args: list[str], timeout_s: int
     ) -> tuple[int, str, str]:
         last: tuple[int, str, str] = (1, "", "")

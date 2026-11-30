@@ -93,6 +93,21 @@ def test_acceptable_band_respects_configured_tolerance(track):
     assert scored_max.accepted
 
 
+def test_exact_title_and_duration_can_accept_an_aggregator_channel(track):
+    scored = _score(
+        track,
+        _candidate(
+            title="The Less I Know the Better",
+            channel="TikTokTunes",
+            duration_s=216.0,
+        ),
+    )
+
+    assert scored.accepted
+    assert scored.artist_score < 45
+    assert scored.title_score >= 95
+
+
 def test_official_signals_are_additive_not_binary(track):
     plain_artist_channel = _score(track, _candidate(channel="Tame Impala"))
     topic = _score(track, _candidate(channel="Tame Impala - Topic"))

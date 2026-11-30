@@ -156,7 +156,20 @@ def score_candidate(
     rejected = duration_rejected
     if rejected is None and title_score < MIN_TITLE_SCORE:
         rejected = "below_threshold"
-    if rejected is None and artist_score < MIN_ARTIST_SCORE and official_bonus < 5.0:
+    # Slowed/sped-up reuploads often live on aggregator channels. An exact
+    # title plus a strong duration match is enough; cover/live penalties still
+    # keep wrong versions below the score threshold.
+    strong_identity = (
+        title_score >= 95.0
+        and duration_diff is not None
+        and duration_diff <= STRONG_DURATION_S
+    )
+    if (
+        rejected is None
+        and artist_score < MIN_ARTIST_SCORE
+        and official_bonus < 5.0
+        and not strong_identity
+    ):
         rejected = "below_threshold"
     if rejected is None and score < min_score:
         rejected = "below_threshold"

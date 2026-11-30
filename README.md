@@ -231,7 +231,7 @@ Spotify `performer`/`title`/`duration` and a 320×320 thumbnail.
 ```text
 ruff check .        clean
 mypy .              clean (54 source files)
-pytest -q           592 passed, 4 skipped
+pytest -q           594 passed, 4 skipped
 render --dry-run    3 PNG verified at 1440×1080
 ```
 

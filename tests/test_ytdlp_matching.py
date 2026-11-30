@@ -242,6 +242,32 @@ def test_proxy_is_passed_to_search_info_and_download(tmp_path, track):
         assert args[args.index("--proxy") + 1] == "http://127.0.0.1:1080"
 
 
+async def test_cookie_source_is_not_rewritten_by_ytdlp(tmp_path, monkeypatch):
+    source = tmp_path / "cookies.txt"
+    content = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t9999999999\tLOGIN_INFO\tsecret\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t9999999999\tSAPISID\tsecret\n"
+    )
+    source.write_text(content, encoding="utf-8")
+    provider = YtDlpProvider(tmp_path, cookies_file=source, retry_backoff_s=0)
+    captured: dict[str, str] = {}
+
+    async def fake_run(args, timeout_s):
+        captured["cookie_path"] = args[args.index("--cookies") + 1]
+        return 0, "", ""
+
+    monkeypatch.setattr("spotify_bot.audio.providers.ytdlp.run_command", fake_run)
+
+    await provider._run_with_retry(
+        ["yt-dlp", "--cookies", str(source), "ytsearch1:test"], 5
+    )
+
+    assert captured["cookie_path"] != str(source)
+    assert not Path(captured["cookie_path"]).exists()
+    assert source.read_text(encoding="utf-8") == content
+
+
 async def test_bot_check_cooldown_stops_network_storm(db, track, tmp_path, monkeypatch):
     provider = YtDlpProvider(
         tmp_path,
