@@ -124,7 +124,7 @@ def main_keyboard(data: DashboardData) -> InlineKeyboardMarkup:
 def _home_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🏠 Панель", callback_data="tf:home")]
+            [InlineKeyboardButton(text="Панель", callback_data="tf:home")]
         ]
     )
 
@@ -133,8 +133,8 @@ def _coverage_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="↻ Проверить", callback_data="tf:sync"),
-                InlineKeyboardButton(text="🏠 Панель", callback_data="tf:home"),
+                InlineKeyboardButton(text="Проверить", callback_data="tf:sync"),
+                InlineKeyboardButton(text="Панель", callback_data="tf:home"),
             ]
         ]
     )

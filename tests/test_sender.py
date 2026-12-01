@@ -10,12 +10,13 @@ from typing import Any
 
 import httpx
 import pytest
+from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramRetryAfter, TelegramServerError
 from aiogram.types import FSInputFile
 from PIL import Image
 
 from spotify_bot.config import Settings
-from spotify_bot.models import Track
+from spotify_bot.models import MatchReview, Track
 from spotify_bot.telegram.links import ODESLI_URL, PlatformLinks, build_caption
 from spotify_bot.telegram.sender import PostLink, SendError, TelegramSender
 
@@ -32,6 +33,7 @@ class SenderFakeBot:
         self.sent: list[tuple[str, dict[str, Any]]] = []
         self.deleted: list[tuple[int, int]] = []
         self.dms: list[tuple[int, str]] = []
+        self.dm_kwargs: list[dict[str, Any]] = []
         self.get_chat_calls: list[int] = []
         self.delete_errors: dict[int, str] = {}
         self.fail_on: str | None = None
@@ -86,11 +88,14 @@ class SenderFakeBot:
             raise RuntimeError("chat lookup failed")
         return SimpleNamespace(id=chat_id, username=self.username)
 
-    async def send_message(self, chat_id: int, text: str) -> SimpleNamespace:
+    async def send_message(
+        self, chat_id: int, text: str, **kwargs: Any
+    ) -> SimpleNamespace:
         self.calls.append("send_message")
         if self.fail_on == "send_message":
             raise RuntimeError("dm failed")
         self.dms.append((chat_id, text))
+        self.dm_kwargs.append(kwargs)
         return SimpleNamespace(message_id=100)
 
 
@@ -641,6 +646,52 @@ async def test_notify_owner(fake_bot: SenderFakeBot, sender: TelegramSender) -> 
     await sender.notify_owner("published")
 
     assert fake_bot.dms == [(1, "published")]
+
+
+class FakeEmoji:
+    def html(self, glyph: str, fallback: str | None = None) -> str:
+        return f'<tg-emoji emoji-id="42">{glyph}</tg-emoji>'
+
+
+@pytest.mark.asyncio
+async def test_review_dm_uses_premium_emoji_and_text_buttons(
+    fake_bot: SenderFakeBot, sender: TelegramSender, track: Track
+) -> None:
+    sender.emoji = FakeEmoji()  # type: ignore[assignment]
+    review = MatchReview(
+        id=7,
+        spotify_id=track.spotify_id,
+        video_id="abc123def45",
+        url="https://www.youtube.com/watch?v=abc123def45",
+        title="YouTube - <Song>",
+        channel="Channel",
+        duration_s=130.0,
+        score=96.0,
+        reason_code="duration_mismatch",
+    )
+
+    await sender.notify_owner_review(track, review)
+
+    _, text = fake_bot.dms[0]
+    assert '<tg-emoji emoji-id="42">⚠️</tg-emoji>' in text
+    assert "&lt;Song&gt;" in text
+    assert fake_bot.dm_kwargs[0]["parse_mode"] == ParseMode.HTML
+    keyboard = fake_bot.dm_kwargs[0]["reply_markup"]
+    assert keyboard.inline_keyboard[0][0].text == "Опубликовать"
+    assert keyboard.inline_keyboard[0][1].text == "Пропустить"
+
+
+@pytest.mark.asyncio
+async def test_notify_owner_upgrades_plain_emoji(
+    fake_bot: SenderFakeBot, sender: TelegramSender
+) -> None:
+    sender.emoji = FakeEmoji()  # type: ignore[assignment]
+
+    await sender.notify_owner("✅ Готово")
+
+    _, text = fake_bot.dms[0]
+    assert '<tg-emoji emoji-id="42">✅</tg-emoji>' in text
+    assert fake_bot.dm_kwargs[0]["parse_mode"] == ParseMode.HTML
 
 
 @pytest.mark.asyncio

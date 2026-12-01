@@ -42,6 +42,27 @@ SEND_RETRY_CAP_S = 60
 
 logger = logging.getLogger(__name__)
 
+_OWNER_EMOJI = (
+    "⚠️",
+    "❌",
+    "✅",
+    "ℹ️",
+    "🎧",
+    "🎵",
+    "📊",
+    "📦",
+    "📶",
+    "🏠",
+    "❤️",
+    "🔄",
+    "➕",
+    "🗑",
+    "🔔",
+    "📌",
+    "🚫",
+    "⚙",
+)
+
 PhotoSentHook = Callable[[int], Awaitable[None]]
 AudioSentHook = Callable[[int], Awaitable[None]]
 
@@ -296,12 +317,14 @@ class TelegramSender:
             else "?"
         )
         score = f"{review.score:.1f}" if review.score is not None else "?"
+        warning = self.emoji.html("⚠️") if self.emoji is not None else "⚠️"
         text = (
-            "⚠️ Спорное совпадение\n"
-            f"Spotify: {track.artist} — {track.title}\n"
-            f"YouTube: {review.title}\n"
-            f"Канал: {review.channel or 'неизвестен'}\n"
-            f"Длительность: YouTube {duration} / Spotify {spotify_duration} · "
+            f"{warning} <b>Спорное совпадение</b>\n"
+            f"<b>Spotify:</b> {html.escape(track.artist, quote=False)} — "
+            f"{html.escape(track.title, quote=False)}\n"
+            f"<b>YouTube:</b> {html.escape(review.title, quote=False)}\n"
+            f"<b>Канал:</b> {html.escape(review.channel or 'неизвестен', quote=False)}\n"
+            f"<b>Длительность:</b> YouTube {duration} / Spotify {spotify_duration} · "
             f"score {score}\n\n"
             "Опубликовать этот вариант?"
         )
@@ -309,11 +332,11 @@ class TelegramSender:
             inline_keyboard=[
                 [
                     InlineKeyboardButton(
-                        text="✅ Опубликовать",
+                        text="Опубликовать",
                         callback_data=f"tf:review:{review.id}:approve",
                     ),
                     InlineKeyboardButton(
-                        text="❌ Пропустить",
+                        text="Пропустить",
                         callback_data=f"tf:review:{review.id}:reject",
                     ),
                 ]
@@ -323,11 +346,23 @@ class TelegramSender:
             await self.bot.send_message(
                 self.settings.tg_owner_id,
                 text,
+                parse_mode=ParseMode.HTML,
                 reply_markup=keyboard,
             )
         except Exception:
             logger.exception("failed to send review DM")
             raise
+
+    def _premium_text(self, text: str) -> str:
+        """Escape plain text and upgrade known emoji to custom emoji tags."""
+        escaped = html.escape(text, quote=False)
+        if self.emoji is None:
+            return escaped
+        for glyph in sorted(_OWNER_EMOJI, key=len, reverse=True):
+            premium = self.emoji.html(glyph)
+            if premium != glyph:
+                escaped = escaped.replace(glyph, premium)
+        return escaped
 
     async def notify_owner(self, text: str) -> None:
         """Send an owner DM; rich when premium emoji is available."""
@@ -352,7 +387,7 @@ class TelegramSender:
         try:
             await self.bot.send_message(
                 self.settings.tg_owner_id,
-                html.escape(text),
+                self._premium_text(text),
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -363,12 +398,12 @@ class TelegramSender:
         stripped = text.strip()
         icon = ""
         rest = stripped
-        for candidate in ("❌", "⚠️", "✅", "ℹ️", "🎧", "🎵"):
+        for candidate in _OWNER_EMOJI:
             if stripped.startswith(candidate):
                 icon = self.emoji.html(candidate) if self.emoji is not None else candidate
                 rest = stripped[len(candidate) :].lstrip(" :—-")
                 break
-        body = html.escape(rest, quote=False).replace("\n", "<br/>")
+        body = self._premium_text(rest).replace("\n", "<br/>")
         if icon:
             return f"<p>{icon} <b>{body}</b></p>"
         return f"<p><b>{body}</b></p>"
